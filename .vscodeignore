@@ -1,2 +1,13 @@
-**/*.ts
-**/tsconfig.json
+**
+!package.json
+!README.md
+!CHANGELOG.md
+!LICENSE.txt
+!CONTRIBUTORS
+!dist/extension.js
+!dist/THIRD_PARTY_NOTICES.txt
+!syntaxes/proto3.tmLanguage.json
+!syntaxes/proto3.codeblock.json
+!snippets/proto3.json
+!snippets/google-api.json
+!images/vscode_extension_icon.png

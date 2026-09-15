@@ -45,6 +45,14 @@ jobs:
       - name: Run tests with coverage
         run: npm run test:coverage
 
+      - name: Package and validate VSIX
+        if: matrix.node-version == '20.x'
+        run: npm run package:vsix
+
+      - name: Test packaged extension
+        if: matrix.node-version == '20.x'
+        run: xvfb-run -a npm run test:vsix
+
       - name: Upload coverage to Codecov
         if: matrix.node-version == '20.x'
         uses: codecov/codecov-action@v4

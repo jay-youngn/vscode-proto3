@@ -38,6 +38,9 @@ jobs:
                   npm run package:vsix
                   echo "VSIX_NAME=$VSIX_NAME" >> "$GITHUB_ENV"
 
+            - name: Test packaged extension
+              run: xvfb-run -a npm run test:vsix
+
             - name: Upload VSIX artifact
               uses: actions/upload-artifact@v4
               with:

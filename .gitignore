@@ -1,5 +1,7 @@
 gen/
 out/
+dist/
+.vscode-test/
 node_modules/
 .DS_Store
 coverage/

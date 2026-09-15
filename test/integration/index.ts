@@ -258,7 +258,22 @@ export async function run(): Promise<void> {
   await fs.writeFile(serviceUri.fsPath, serviceSource);
   const extension = vscode.extensions.getExtension('jay-youngn.vscode-proto3-next');
   assert.ok(extension, 'Development extension was not loaded');
+  if (process.env.PROTO3_PACKAGED_TEST === '1') {
+    const expectedExtensionPath = process.env.PROTO3_PACKAGED_EXTENSION_PATH;
+    assert.ok(expectedExtensionPath, 'Packaged tests must declare their isolated extension path');
+    const extensionPath = await fs.realpath(extension.extensionPath);
+    assert.strictEqual(extensionPath, await fs.realpath(expectedExtensionPath));
+    assert.notStrictEqual(extensionPath, temporaryPath);
+    assert.ok(!temporaryPath.startsWith(`${extensionPath}${path.sep}`));
+    assert.strictEqual(extension.packageJSON.main, './dist/extension.js');
+    for (const absent of ['src', 'out', 'node_modules']) {
+      await assert.rejects(fs.access(path.join(extensionPath, absent)), { code: 'ENOENT' });
+    }
+    assert.deepStrictEqual(await fs.readdir(__dirname), ['index.js']);
+    await assert.rejects(fs.access(path.join(__dirname, 'node_modules')), { code: 'ENOENT' });
+  }
   await extension.activate();
+  assert.ok(extension.isActive, 'The extension must activate from its declared entry point');
   const model = await vscode.workspace.openTextDocument(modelUri);
   await vscode.window.showTextDocument(model);
   assert.strictEqual(model.languageId, 'proto3');
@@ -389,6 +404,22 @@ export async function run(): Promise<void> {
   );
 
   const service = await vscode.workspace.openTextDocument(serviceUri);
+  await vscode.window.showTextDocument(service);
+  const importDefinitions = await vscode.commands.executeCommand<vscode.Location[]>(
+    'vscode.executeDefinitionProvider',
+    serviceUri,
+    positionOf(service, 'model.proto')
+  );
+  assert.ok(importDefinitions?.length, 'Import navigation must resolve through bundled fast-glob');
+  assert.strictEqual(importDefinitions[0].uri.toString(), modelUri.toString());
+  const symbols = await vscode.commands.executeCommand<vscode.DocumentSymbol[]>(
+    'vscode.executeDocumentSymbolProvider',
+    modelUri
+  );
+  const requestSymbol = symbols?.find(symbol => symbol.name === 'Request');
+  assert.ok(requestSymbol, 'Bundled protobufjs tokenizer must provide message symbols');
+  assert.ok(requestSymbol.children.some(symbol => symbol.name === 'Data'));
+  assert.ok(requestSymbol.children.some(symbol => symbol.name === 'Choice'));
   assert.deepStrictEqual(
     referenceKeys(await references(service, 'Request')),
     referenceKeys(updatedReferences),
@@ -407,6 +438,22 @@ export async function run(): Promise<void> {
   await assertNativeDeclarationReferences(model, 'Envelope {');
   const commands = await vscode.commands.getCommands(true);
   assert.ok(!commands.includes('proto3.findTypeReferences'));
+  if (process.env.PROTO3_PACKAGED_TEST === '1') {
+    const entry = require(path.join(extension.extensionPath, extension.packageJSON.main));
+    assert.strictEqual(typeof entry.activate, 'function');
+    assert.strictEqual(typeof entry.deactivate, 'function');
+    await entry.deactivate();
+    const resultPath = process.env.PROTO3_VSIX_RESULT;
+    assert.ok(resultPath, 'The packaged test runner must request a result marker');
+    await fs.writeFile(
+      resultPath,
+      JSON.stringify({
+        success: true,
+        extensionPath: extension.extensionPath,
+        vscodeVersion: vscode.version,
+      })
+    );
+  }
   console.log(
     'PROTO3_INTEGRATION_SUCCESS: native declaration references, usage definitions, nested hover links, and unsaved edits passed'
   );

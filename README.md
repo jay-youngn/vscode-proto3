@@ -37,6 +37,26 @@ Files with incomplete or invalid syntax are skipped until they can be parsed; ot
 
 See [CHANGELOG.md](CHANGELOG.md)
 
+## Development and Packaging
+
+Use Node.js 18 or newer and install dependencies with `npm ci`.
+
+- `npm run build` compiles TypeScript and creates a development bundle with a source map.
+- `npm run typecheck` checks types without emitting files.
+- `npm test` and `npm run test:coverage` run the existing Mocha suite.
+- F5 starts the extension with bundle and type-check watchers.
+- `npm run package:vsix` creates a minified production VSIX and validates its file list.
+- `npm run test:vsix` tests that VSIX in an isolated Extension Development Host.
+
+The package contains one JavaScript bundle and required extension resources.
+Bundled dependency licenses and copyright notices are generated in
+`dist/THIRD_PARTY_NOTICES.txt`. Source maps are included only in development builds.
+
+The packaged tests download VS Code by default. Set `VSCODE_EXECUTABLE_PATH` to an
+existing VS Code executable to use a local installation, or `VSCODE_VERSION` to
+choose a test version. On macOS, the executable is typically
+`/Applications/Visual Studio Code.app/Contents/MacOS/Code` (or `Electron` on older versions).
+
 -----
 
 ## 🧩 Original Features (Inherited from vscode-proto3)

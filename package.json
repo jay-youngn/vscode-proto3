@@ -21,7 +21,10 @@
   "activationEvents": [
     "onLanguage:proto3"
   ],
-  "main": "./out/src/proto3Main",
+  "main": "./dist/extension.js",
+  "vsce": {
+    "dependencies": false
+  },
   "contributes": {
     "commands": [
       {
@@ -120,39 +123,48 @@
     }
   },
   "scripts": {
-    "vscode:prepublish": "npm run build",
-    "compile": "tsc -watch -p ./",
-    "build": "tsc -p ./",
+    "vscode:prepublish": "npm run build:production",
+    "compile": "node esbuild.mjs --watch",
+    "typecheck": "tsc --noEmit -p ./",
+    "typecheck:watch": "tsc --noEmit --watch -p ./",
+    "build": "tsc -p ./ && node esbuild.mjs",
+    "build:production": "npm run typecheck && node esbuild.mjs --production",
     "test": "npm run build && mocha --ui tdd \"out/test/**/*.test.js\"",
     "test:coverage": "npm run build && c8 --reporter=lcov --reporter=text mocha --ui tdd \"out/test/**/*.test.js\"",
-    "lint": "eslint src --ext .ts",
-    "lint:fix": "eslint src --ext .ts --fix",
+    "lint": "eslint src esbuild.mjs scripts --ext .ts,.mjs",
+    "lint:fix": "eslint src esbuild.mjs scripts --ext .ts,.mjs --fix",
     "lint:md": "markdownlint **/*.md --ignore node_modules",
     "lint:md:fix": "markdownlint **/*.md --ignore node_modules --fix",
     "format": "prettier --write \"src/**/*.ts\" \"test/**/*.ts\"",
     "format:check": "prettier --check \"src/**/*.ts\" \"test/**/*.ts\"",
     "verify": "npm run lint && npm run lint:md && npm run format:check && npm test -- --forbid-only",
-    "package:vsix": "vsce package --out vscode-proto3-${npm_package_version}.vsix"
+    "package:vsix": "vsce package --out vscode-proto3-${npm_package_version}.vsix && npm run package:verify",
+    "package:verify": "node scripts/verify-vsix.mjs",
+    "test:vsix": "tsc -p ./ && node scripts/test-vsix.mjs"
   },
   "devDependencies": {
-    "@vscode/vsce": "^2.32.0",
     "@eslint/js": "^9.39.1",
     "@types/mocha": "^10.0.10",
     "@types/node": "^20.17.12",
     "@types/vscode": "^1.75.0",
     "@typescript-eslint/eslint-plugin": "^8.19.1",
     "@typescript-eslint/parser": "^8.19.1",
+    "@vscode/test-electron": "2.5.2",
+    "@vscode/vsce": "^2.32.0",
     "c8": "^10.1.3",
+    "esbuild": "0.28.2",
     "eslint": "^9.17.0",
     "lint-staged": "^16.2.7",
     "markdownlint-cli": "^0.46.0",
     "mocha": "^11.0.1",
     "prettier": "^3.4.2",
     "typescript": "^5.7.2",
-    "typescript-eslint": "^8.49.0"
+    "typescript-eslint": "^8.49.0",
+    "yauzl": "2.10.0"
   },
   "dependencies": {
     "fast-glob": "^3.3.3",
+    "long": "^5.3.2",
     "protobufjs": "^7.5.0"
   },
   "lint-staged": {
