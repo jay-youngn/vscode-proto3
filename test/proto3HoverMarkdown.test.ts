@@ -1,10 +1,6 @@
 import * as assert from 'assert';
 import { parseProtoDocument } from '../src/proto3TypeIndex';
-import {
-  FIND_TYPE_REFERENCES,
-  OPEN_TYPE_DEFINITION,
-  renderTypeHover,
-} from '../src/proto3HoverMarkdown';
+import { OPEN_TYPE_DEFINITION, renderTypeHover } from '../src/proto3HoverMarkdown';
 
 suite('Proto3 hover markdown', () => {
   const uri = 'file:///project%20files/types(1).proto';
@@ -35,6 +31,8 @@ suite('Proto3 hover markdown', () => {
     assert.ok(markdown.includes('Response data'));
     assert.ok(!markdown.includes('hidden'));
     assert.ok(!markdown.includes('`name:'));
+    assert.ok(!markdown.includes('Find References'));
+    assert.ok(!markdown.includes('findTypeReferences'));
     const links = Array.from(markdown.matchAll(/command:([^?]+)\?([^\)]+)\)/g), match => ({
       command: match[1],
       args: JSON.parse(decodeURIComponent(match[2])),
@@ -42,7 +40,6 @@ suite('Proto3 hover markdown', () => {
     assert.deepStrictEqual(links, [
       { command: OPEN_TYPE_DEFINITION, args: [{ uri, fullName: 'example.Reply.Data' }] },
       { command: OPEN_TYPE_DEFINITION, args: [{ uri, fullName: 'example.Reply.Kind' }] },
-      { command: FIND_TYPE_REFERENCES, args: [{ uri, fullName: 'example.Reply' }] },
     ]);
   });
 
@@ -64,7 +61,7 @@ suite('Proto3 hover markdown', () => {
     assert.ok(!markdown.includes('<img src=x>'));
     assert.ok(!markdown.includes('[field](command:unexpected)'));
     assert.ok(!markdown.includes('[nested](command:unexpected)'));
-    assert.strictEqual(Array.from(markdown.matchAll(/\]\(command:/g)).length, 2);
+    assert.strictEqual(Array.from(markdown.matchAll(/\]\(command:/g)).length, 1);
   });
 
   test('renders enum values, including negative values and comments', () => {

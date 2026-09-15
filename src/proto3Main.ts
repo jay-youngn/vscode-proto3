@@ -30,7 +30,10 @@ export function activate(ctx: vscode.ExtensionContext): void {
     )
   );
   ctx.subscriptions.push(
-    vscode.languages.registerDefinitionProvider(PROTO3_MODE, new Proto3DefinitionProvider())
+    vscode.languages.registerDefinitionProvider(
+      PROTO3_MODE,
+      new Proto3DefinitionProvider(typeWorkspace)
+    )
   );
   ctx.subscriptions.push(
     vscode.languages.registerHoverProvider(PROTO3_MODE, new Proto3HoverProvider(typeWorkspace))

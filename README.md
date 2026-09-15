@@ -19,9 +19,14 @@ This extension extends the original functionality with significant improvements:
   - **Nested Structures**: Click nested message and enum names to jump to their definitions.
     Summaries show direct field counts, nested type counts, and enum value counts.
   - **Formatted Documentation**: Comments are beautifully formatted, preserving multi-line structures.
-- **Find References**: Use Shift+F12, **Find All References**, or **Find References** in a message hover
-  to locate direct field and RPC request/response references. Both positions of a streaming RPC are included
-  when they use the same type. Cmd/Ctrl+click and F12 still go to definitions.
+- **Find References**: Cmd+click (macOS) or Ctrl+click (Windows/Linux) a message declaration name
+  to find its direct field and RPC request/response references. F12 on the declaration uses the same native action.
+  Type names in fields and RPC signatures still navigate to their definitions.
+  Shift+F12 and **Find All References** remain available at either location.
+  With VS Code's default navigation settings, one reference opens directly and multiple references open in Peek.
+
+Declaration navigation follows `editor.gotoLocation.alternativeDefinitionCommand`
+(default: `editor.action.goToReferences`) and respects custom editor navigation settings.
 
 Reference searches cover all workspace folders and open Proto documents, including unsaved changes.
 External `protoc.options` import paths resolve dependencies but are not searched for callers.

@@ -5,7 +5,6 @@ import * as path from 'path';
 import * as vscode from 'vscode';
 
 const definitionCommand = 'proto3.openTypeDefinition';
-const referenceCommand = 'proto3.findTypeReferences';
 const modelSource = `syntax = "proto3";
 package integration;
 
@@ -100,7 +99,7 @@ async function hover(document: vscode.TextDocument, text: string): Promise<vscod
       content =>
         typeof content === 'object' &&
         'value' in content &&
-        content.value.includes('Find References')
+        content.value.includes('**message integration\\.Request**')
     );
   assert.ok(markdown && typeof markdown === 'object' && 'value' in markdown);
   return markdown as vscode.MarkdownString;
@@ -115,6 +114,108 @@ function links(markdown: vscode.MarkdownString): CommandLink[] {
 
 async function executeLink(link: CommandLink): Promise<void> {
   await vscode.commands.executeCommand(link.command, ...link.args);
+}
+
+async function assertDefinition(
+  source: vscode.TextDocument,
+  token: string,
+  target: vscode.TextDocument,
+  declaration: string
+): Promise<void> {
+  const definitions = await vscode.commands.executeCommand<
+    Array<vscode.Location | vscode.LocationLink>
+  >('vscode.executeDefinitionProvider', source.uri, positionOf(source, token));
+  assert.ok(definitions);
+  assert.strictEqual(definitions.length, 1, `Expected one real definition for ${token}`);
+  const result = definitions[0];
+  const uri = 'targetUri' in result ? result.targetUri : result.uri;
+  const range =
+    'targetUri' in result ? (result.targetSelectionRange ?? result.targetRange) : result.range;
+  assert.strictEqual(uri.toString(), target.uri.toString());
+  assert.ok(range.start.isEqual(positionOf(target, declaration)));
+  assert.strictEqual(target.getText(range), declaration.split(' ')[0]);
+}
+
+async function waitFor(check: () => boolean, failure: string): Promise<void> {
+  const deadline = Date.now() + 5000;
+  while (!check()) {
+    assert.ok(Date.now() < deadline, failure);
+    await new Promise<void>(resolve => setTimeout(resolve, 20));
+  }
+}
+
+async function assertNativeDeclarationReferences(
+  document: vscode.TextDocument,
+  declaration: string,
+  singleReference?: string
+): Promise<void> {
+  const position = positionOf(document, declaration);
+  const editor = await vscode.window.showTextDocument(document);
+  editor.selection = new vscode.Selection(position, position);
+  let referenceContext: vscode.ReferenceContext | undefined;
+  // This provider observes the native request and contributes no reference locations.
+  const observer = vscode.languages.registerReferenceProvider('proto3', {
+    provideReferences(source, at, context) {
+      if (source.uri.toString() === document.uri.toString() && at.isEqual(position)) {
+        referenceContext = context;
+      }
+      return [];
+    },
+  });
+  try {
+    await vscode.commands.executeCommand('editor.action.revealDefinition');
+    await waitFor(
+      () => referenceContext !== undefined,
+      `Native Go to Definition did not request references for ${declaration}`
+    );
+    assert.strictEqual(referenceContext?.includeDeclaration, true);
+    if (singleReference) {
+      await waitFor(
+        () =>
+          vscode.window.activeTextEditor?.document.uri.toString() === document.uri.toString() &&
+          !!vscode.window.activeTextEditor.selection.active.isEqual(
+            positionOf(document, singleReference)
+          ),
+        'The native single-reference action must navigate to its only usage'
+      );
+    } else {
+      // VS Code starts its alternative action without awaiting its reference widget.
+      await new Promise<void>(resolve => setTimeout(resolve, 150));
+    }
+  } finally {
+    observer.dispose();
+  }
+}
+
+async function assertNativeUsageDefinition(
+  source: vscode.TextDocument,
+  usage: string,
+  target: vscode.TextDocument,
+  declaration: string
+): Promise<void> {
+  await assertDefinition(source, usage, target, declaration);
+  const editor = await vscode.window.showTextDocument(source);
+  const position = positionOf(source, usage);
+  editor.selection = new vscode.Selection(position, position);
+  let referenceCalls = 0;
+  const observer = vscode.languages.registerReferenceProvider('proto3', {
+    provideReferences() {
+      referenceCalls++;
+      return [];
+    },
+  });
+  try {
+    await vscode.commands.executeCommand('editor.action.revealDefinition');
+    await waitFor(
+      () =>
+        vscode.window.activeTextEditor?.document.uri.toString() === target.uri.toString() &&
+        !!vscode.window.activeTextEditor.selection.active.isEqual(positionOf(target, declaration)),
+      `Usage ${usage} did not navigate to its declaration`
+    );
+    assert.strictEqual(referenceCalls, 0, 'Usage navigation must not invoke reference search');
+  } finally {
+    observer.dispose();
+  }
 }
 
 // Invoked only by --extensionTestsPath, so ordinary Mocha tests never require vscode.
@@ -139,6 +240,17 @@ export async function run(): Promise<void> {
       { compile_on_save: false, renumber_on_save: false },
       vscode.ConfigurationTarget.WorkspaceFolder
     );
+  const editorConfiguration = vscode.workspace.getConfiguration('editor', folder.uri);
+  await editorConfiguration.update(
+    'gotoLocation.alternativeDefinitionCommand',
+    'editor.action.goToReferences',
+    vscode.ConfigurationTarget.WorkspaceFolder
+  );
+  await editorConfiguration.update(
+    'gotoLocation.multipleReferences',
+    'peek',
+    vscode.ConfigurationTarget.WorkspaceFolder
+  );
 
   const modelUri = vscode.Uri.joinPath(folder.uri, 'model.proto');
   const serviceUri = vscode.Uri.joinPath(folder.uri, 'service.proto');
@@ -221,9 +333,11 @@ export async function run(): Promise<void> {
   assert.match(requestHover.value, /1 (nested )?enum/);
   assert.match(requestHover.value, /2 values/);
   assert.ok(!requestHover.value.includes('[unsafe](command:proto3.integrationUnsafe)'));
+  assert.ok(!requestHover.value.includes('Find References'));
+  assert.ok(!requestHover.value.includes('proto3.findTypeReferences'));
   assert.deepStrictEqual(
     requestHover.isTrusted,
-    { enabledCommands: [definitionCommand, referenceCommand] },
+    { enabledCommands: [definitionCommand] },
     'Hover trust must be restricted to its own navigation commands'
   );
   const requestLinks = links(requestHover);
@@ -235,13 +349,7 @@ export async function run(): Promise<void> {
     link =>
       link.command === definitionCommand && link.args[0].fullName === 'integration.Request.Choice'
   );
-  const referenceLink = requestLinks.find(
-    link => link.command === referenceCommand && link.args[0].fullName === 'integration.Request'
-  );
-  assert.ok(
-    dataLink && choiceLink && referenceLink,
-    'Hover must expose nested type and reference links'
-  );
+  assert.ok(dataLink && choiceLink, 'Hover must expose nested type links');
   assert.strictEqual(dataLink.args[0].uri, modelUri.toString());
 
   await executeLink(choiceLink);
@@ -280,15 +388,26 @@ export async function run(): Promise<void> {
     'References must include unsaved fields'
   );
 
-  await executeLink(referenceLink);
-  await vscode.commands.executeCommand('closeReferenceSearch');
   const service = await vscode.workspace.openTextDocument(serviceUri);
   assert.deepStrictEqual(
     referenceKeys(await references(service, 'Request')),
     referenceKeys(updatedReferences),
     'Querying the RPC occurrence must resolve the same message identity'
   );
+  await assertDefinition(model, 'Request {', model, 'Request {');
+  await assertDefinition(model, 'Data {', model, 'Data {');
+  await assertNativeUsageDefinition(service, 'Request', model, 'Request {');
+  await assertNativeUsageDefinition(service, 'Reply', model, 'Reply {');
+  await assertNativeUsageDefinition(model, 'Data data = 1;', model, 'Data {');
+  await assertNativeDeclarationReferences(model, 'Child {', 'Child child = 4;');
+  await assertNativeDeclarationReferences(model, 'Data {');
+  await vscode.commands.executeCommand('closeReferenceSearch');
+  await assertNativeDeclarationReferences(model, 'Request {');
+  await vscode.commands.executeCommand('closeReferenceSearch');
+  await assertNativeDeclarationReferences(model, 'Envelope {');
+  const commands = await vscode.commands.getCommands(true);
+  assert.ok(!commands.includes('proto3.findTypeReferences'));
   console.log(
-    'PROTO3_INTEGRATION_SUCCESS: native hover, references, navigation, and unsaved edits passed'
+    'PROTO3_INTEGRATION_SUCCESS: native declaration references, usage definitions, nested hover links, and unsaved edits passed'
   );
 }

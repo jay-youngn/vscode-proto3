@@ -7,13 +7,28 @@ import fg = require('fast-glob');
 import { guessScope, Proto3ScopeKind } from './proto3ScopeGuesser';
 import { Proto3Import } from './proto3Import';
 import { Proto3Primitive } from './proto3Primitive';
+import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
 
 export class Proto3DefinitionProvider implements vscode.DefinitionProvider {
+  constructor(private readonly types: Proto3TypeWorkspace) {}
+
   public async provideDefinition(
     document: vscode.TextDocument,
     position: vscode.Position,
-    _token: vscode.CancellationToken
+    token: vscode.CancellationToken
   ): Promise<vscode.Definition | undefined> {
+    if (token.isCancellationRequested) return undefined;
+    const index = this.types.getIndex(document);
+    if (index) {
+      const type = await this.types.resolveAt(document, position, token);
+      if (token.isCancellationRequested) return undefined;
+      if (type) {
+        // A self-definition lets VS Code's native Cmd/Ctrl+click action fall back to references.
+        // Providers also run while hovering, so they must only return locations, not run commands.
+        return this.types.locate(type, token);
+      }
+    }
+
     const scope = guessScope(document, position.line);
     if (scope.kind === Proto3ScopeKind.Comment) {
       return undefined;
@@ -23,8 +38,8 @@ export class Proto3DefinitionProvider implements vscode.DefinitionProvider {
     const targetDefinition = targetRange
       ? document.getText(targetRange)
       : document.getWordRangeAtPosition(position)
-      ? document.getText(document.getWordRangeAtPosition(position)!)
-      : '';
+        ? document.getText(document.getWordRangeAtPosition(position)!)
+        : '';
 
     if (!targetDefinition) {
       return undefined;
@@ -50,6 +65,8 @@ export class Proto3DefinitionProvider implements vscode.DefinitionProvider {
       // Show subtle status bar message for missing reference
       vscode.window.setStatusBarMessage(`Could not find ${targetDefinition} definition`, 3000);
     }
+    // For parsed files, type identity comes exclusively from the shared scoped index.
+    if (index) return undefined;
     const messageOrEnumPattern = `\\s*(\\w+\\.)*\\w+\\s*`;
     const messageFieldPattern = `\\s+\\w+\\s*=\\s*\\d+;.*`;
     const rpcReqOrRspPattern = `\\s*\\(\\s*(stream\\s+)?${messageOrEnumPattern}\\s*\\)\\s*`;
@@ -139,9 +156,9 @@ export class Proto3DefinitionProvider implements vscode.DefinitionProvider {
       } else {
         for (let lineIndex = 0; lineIndex < lines.length; lineIndex++) {
           const line = lines[lineIndex];
-          const messageDefinitionRegexMatch = new RegExp(`\\s*(message|enum)\\s*${target}\\s*{`).exec(
-            line
-          );
+          const messageDefinitionRegexMatch = new RegExp(
+            `\\s*(message|enum)\\s*${target}\\s*{`
+          ).exec(line);
           if (messageDefinitionRegexMatch && messageDefinitionRegexMatch.length) {
             const uri = vscode.Uri.file(file.toString());
             const range = this.getTargetLocationInline(

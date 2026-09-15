@@ -1,8 +1,7 @@
 import type { ProtoTypeDeclaration, ProtoTypeIdentity } from './proto3TypeIndex';
 
 export const OPEN_TYPE_DEFINITION = 'proto3.openTypeDefinition';
-export const FIND_TYPE_REFERENCES = 'proto3.findTypeReferences';
-export const HOVER_COMMANDS = [OPEN_TYPE_DEFINITION, FIND_TYPE_REFERENCES];
+export const HOVER_COMMANDS = [OPEN_TYPE_DEFINITION];
 
 export function escapeMarkdown(text: string): string {
   return text.replace(/[\\`*_{}\[\]()<>#+.!|~-]/g, '\\$&');
@@ -58,7 +57,6 @@ export function renderTypeHover(type: ProtoTypeDeclaration): string {
         result += `- ${typeLink(`\`${nested.name}\``, OPEN_TYPE_DEFINITION, nested)} — ${count(nested.values.length, 'value')}${inlineComment(nested.comment)}\n`;
       }
     }
-    result += `\n${typeLink('Find References', FIND_TYPE_REFERENCES, type)}\n`;
   } else if (type.values.length) {
     result += '**Values:**\n\n';
     for (const value of type.values) {
