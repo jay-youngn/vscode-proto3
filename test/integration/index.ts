@@ -1,0 +1,294 @@
+import * as assert from 'assert';
+import * as fs from 'fs/promises';
+import * as os from 'os';
+import * as path from 'path';
+import * as vscode from 'vscode';
+
+const definitionCommand = 'proto3.openTypeDefinition';
+const referenceCommand = 'proto3.findTypeReferences';
+const modelSource = `syntax = "proto3";
+package integration;
+
+// [unsafe](command:proto3.integrationUnsafe)
+message Request {
+  // Nested request data.
+  message Data { string value = 1; }
+  message Summary {
+    message Child { string value = 1; }
+    enum Kind { NONE = 0; }
+    map<string, string> entries = 1;
+    oneof content {
+      string label = 2;
+      int32 count = 3;
+    }
+    Child child = 4;
+  }
+  enum Choice { UNKNOWN = 0; FIRST = 1; }
+  Data data = 1;
+  map<string, Data> values = 2;
+  oneof selected {
+    Data alternate = 3;
+    string label = 4;
+  }
+}
+
+message Reply {
+  message Data { string value = 1; }
+  Data data = 1;
+}
+
+message Envelope {
+  Request request = 1;
+  Reply reply = 2;
+}
+`;
+
+const serviceSource = `syntax = "proto3";
+package integration;
+import "model.proto";
+
+service Endpoint {
+  rpc Duplex (
+    stream Request
+  ) returns (
+    stream Request
+  );
+  rpc Fetch(Request) returns (Reply);
+}
+`;
+
+interface CommandLink {
+  command: string;
+  args: [{ uri: string; fullName: string }];
+}
+
+function positionOf(document: vscode.TextDocument, text: string): vscode.Position {
+  const offset = document.getText().indexOf(text);
+  assert.ok(offset >= 0, `Missing fixture token: ${text}`);
+  return document.positionAt(offset);
+}
+
+async function references(document: vscode.TextDocument, text: string): Promise<vscode.Location[]> {
+  const locations = await vscode.commands.executeCommand<vscode.Location[]>(
+    'vscode.executeReferenceProvider',
+    document.uri,
+    positionOf(document, text)
+  );
+  assert.ok(locations, `Reference provider did not return locations for ${text}`);
+  return locations;
+}
+
+function referenceKeys(locations: vscode.Location[]): string[] {
+  return locations
+    .map(
+      location =>
+        `${location.uri.toString()}:${location.range.start.line}:${location.range.start.character}`
+    )
+    .sort();
+}
+
+async function hover(document: vscode.TextDocument, text: string): Promise<vscode.MarkdownString> {
+  const hovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+    'vscode.executeHoverProvider',
+    document.uri,
+    positionOf(document, text)
+  );
+  assert.ok(hovers && hovers.length > 0, `No hover for ${text}`);
+  const markdown = hovers
+    .flatMap(result => result.contents)
+    .find(
+      content =>
+        typeof content === 'object' &&
+        'value' in content &&
+        content.value.includes('Find References')
+    );
+  assert.ok(markdown && typeof markdown === 'object' && 'value' in markdown);
+  return markdown as vscode.MarkdownString;
+}
+
+function links(markdown: vscode.MarkdownString): CommandLink[] {
+  return Array.from(markdown.value.matchAll(/\]\((command:[^)]+)\)/g), match => {
+    const uri = vscode.Uri.parse(match[1]);
+    return { command: uri.path, args: JSON.parse(decodeURIComponent(uri.query)) };
+  });
+}
+
+async function executeLink(link: CommandLink): Promise<void> {
+  await vscode.commands.executeCommand(link.command, ...link.args);
+}
+
+// Invoked only by --extensionTestsPath, so ordinary Mocha tests never require vscode.
+export async function run(): Promise<void> {
+  const folder = vscode.workspace.workspaceFolders?.[0];
+  assert.ok(folder, 'Start the integration host with a temporary workspace folder');
+  assert.ok(
+    path.basename(folder.uri.fsPath).startsWith('vscode-proto3-integration-'),
+    'Integration fixtures must run in a vscode-proto3-integration-* temporary workspace'
+  );
+  const temporaryPath = await fs.realpath(folder.uri.fsPath);
+  const temporaryRoot = await fs.realpath(os.tmpdir());
+  const relativePath = path.relative(temporaryRoot, temporaryPath);
+  assert.ok(
+    relativePath.length > 0 && !relativePath.startsWith('..') && !path.isAbsolute(relativePath),
+    'Integration fixtures must remain outside the repository'
+  );
+  await vscode.workspace
+    .getConfiguration(undefined, folder.uri)
+    .update(
+      'protoc',
+      { compile_on_save: false, renumber_on_save: false },
+      vscode.ConfigurationTarget.WorkspaceFolder
+    );
+
+  const modelUri = vscode.Uri.joinPath(folder.uri, 'model.proto');
+  const serviceUri = vscode.Uri.joinPath(folder.uri, 'service.proto');
+  await fs.writeFile(modelUri.fsPath, modelSource);
+  await fs.writeFile(serviceUri.fsPath, serviceSource);
+  const extension = vscode.extensions.getExtension('jay-youngn.vscode-proto3-next');
+  assert.ok(extension, 'Development extension was not loaded');
+  await extension.activate();
+  const model = await vscode.workspace.openTextDocument(modelUri);
+  await vscode.window.showTextDocument(model);
+  assert.strictEqual(model.languageId, 'proto3');
+  assert.ok(
+    !vscode.workspace.textDocuments.some(
+      document => document.uri.toString() === serviceUri.toString()
+    ),
+    'The RPC caller should initially be unopened'
+  );
+
+  const requestReferences = await references(model, 'Request {');
+  const directRequestReferences = requestReferences.filter(
+    location =>
+      !(
+        location.uri.toString() === modelUri.toString() &&
+        location.range.contains(positionOf(model, 'Request {'))
+      )
+  );
+  assert.strictEqual(
+    directRequestReferences.length,
+    4,
+    'Request must include three RPC positions and one field'
+  );
+  assert.strictEqual(
+    directRequestReferences.filter(location => location.uri.toString() === serviceUri.toString())
+      .length,
+    3,
+    'Both request and response positions of the streaming RPC must be retained'
+  );
+  assert.strictEqual(new Set(referenceKeys(requestReferences)).size, requestReferences.length);
+  for (const location of directRequestReferences) {
+    const document =
+      location.uri.toString() === modelUri.toString()
+        ? model
+        : await vscode.workspace.openTextDocument(location.uri);
+    assert.strictEqual(
+      document.getText(location.range),
+      'Request',
+      'References must select only the type name'
+    );
+  }
+
+  const requestDataReferences = await references(model, 'Data {');
+  const requestDataDeclaration = positionOf(model, 'Data {');
+  const directDataReferences = requestDataReferences.filter(
+    location =>
+      !(
+        location.uri.toString() === modelUri.toString() &&
+        location.range.contains(requestDataDeclaration)
+      )
+  );
+  assert.strictEqual(
+    directDataReferences.length,
+    3,
+    'Data must include its field, map value, and oneof member'
+  );
+  assert.ok(
+    directDataReferences.every(location => location.uri.toString() === modelUri.toString())
+  );
+  assert.ok(
+    directDataReferences.every(
+      location => location.range.start.line < positionOf(model, 'message Reply').line
+    )
+  );
+
+  const requestHover = await hover(model, 'Request {');
+  assert.ok(requestHover.value.includes('Nested Messages:'));
+  assert.ok(requestHover.value.includes('Nested Enums:'));
+  assert.match(requestHover.value, /1 field/);
+  assert.match(requestHover.value, /4 fields/);
+  assert.match(requestHover.value, /1 (nested )?message/);
+  assert.match(requestHover.value, /1 (nested )?enum/);
+  assert.match(requestHover.value, /2 values/);
+  assert.ok(!requestHover.value.includes('[unsafe](command:proto3.integrationUnsafe)'));
+  assert.deepStrictEqual(
+    requestHover.isTrusted,
+    { enabledCommands: [definitionCommand, referenceCommand] },
+    'Hover trust must be restricted to its own navigation commands'
+  );
+  const requestLinks = links(requestHover);
+  const dataLink = requestLinks.find(
+    link =>
+      link.command === definitionCommand && link.args[0].fullName === 'integration.Request.Data'
+  );
+  const choiceLink = requestLinks.find(
+    link =>
+      link.command === definitionCommand && link.args[0].fullName === 'integration.Request.Choice'
+  );
+  const referenceLink = requestLinks.find(
+    link => link.command === referenceCommand && link.args[0].fullName === 'integration.Request'
+  );
+  assert.ok(
+    dataLink && choiceLink && referenceLink,
+    'Hover must expose nested type and reference links'
+  );
+  assert.strictEqual(dataLink.args[0].uri, modelUri.toString());
+
+  await executeLink(choiceLink);
+  assert.strictEqual(
+    vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection),
+    'Choice'
+  );
+  await executeLink(dataLink);
+  assert.strictEqual(
+    vscode.window.activeTextEditor?.document.getText(vscode.window.activeTextEditor.selection),
+    'Data'
+  );
+
+  const edit = new vscode.WorkspaceEdit();
+  edit.insert(modelUri, new vscode.Position(0, 0), '// Unsaved leading lines.\n\n');
+  edit.insert(
+    modelUri,
+    model.positionAt(model.getText().length),
+    '\nmessage Unsaved { Request value = 1; }\n'
+  );
+  assert.ok(await vscode.workspace.applyEdit(edit));
+  assert.ok(model.isDirty, 'The fixture must exercise unsaved document content');
+  await executeLink(dataLink);
+  const editor = vscode.window.activeTextEditor;
+  assert.ok(editor);
+  assert.strictEqual(editor.document.uri.toString(), modelUri.toString());
+  assert.strictEqual(editor.document.getText(editor.selection), 'Data');
+  assert.ok(
+    editor.selection.start.isEqual(positionOf(model, 'Data {')),
+    'Saved hover links must resolve current source positions'
+  );
+  const updatedReferences = await references(model, 'Request {');
+  assert.strictEqual(
+    updatedReferences.length,
+    requestReferences.length + 1,
+    'References must include unsaved fields'
+  );
+
+  await executeLink(referenceLink);
+  await vscode.commands.executeCommand('closeReferenceSearch');
+  const service = await vscode.workspace.openTextDocument(serviceUri);
+  assert.deepStrictEqual(
+    referenceKeys(await references(service, 'Request')),
+    referenceKeys(updatedReferences),
+    'Querying the RPC occurrence must resolve the same message identity'
+  );
+  console.log(
+    'PROTO3_INTEGRATION_SUCCESS: native hover, references, navigation, and unsaved edits passed'
+  );
+}

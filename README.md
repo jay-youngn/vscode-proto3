@@ -16,8 +16,17 @@ This extension extends the original functionality with significant improvements:
 - **Enhanced Import Resolution**: Automatically resolves imports using paths defined in `protoc.options`, enabling reliable "Go to Definition" across your workspace.
 - **Rich Hover Support**:
   - **Definition Preview**: Hover over message or enum types to view their complete definition, including fields and numbers.
-  - **Nested Structures**: Full support for visualizing nested messages and enums.
+  - **Nested Structures**: Click nested message and enum names to jump to their definitions.
+    Summaries show direct field counts, nested type counts, and enum value counts.
   - **Formatted Documentation**: Comments are beautifully formatted, preserving multi-line structures.
+- **Find References**: Use Shift+F12, **Find All References**, or **Find References** in a message hover
+  to locate direct field and RPC request/response references. Both positions of a streaming RPC are included
+  when they use the same type. Cmd/Ctrl+click and F12 still go to definitions.
+
+Reference searches cover all workspace folders and open Proto documents, including unsaved changes.
+External `protoc.options` import paths resolve dependencies but are not searched for callers.
+References are direct: a nested field type does not inherit the RPC references of its enclosing request or response.
+Files with incomplete or invalid syntax are skipped until they can be parsed; other files remain searchable.
 
 ## 📚 Release Notes
 

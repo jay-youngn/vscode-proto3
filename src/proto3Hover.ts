@@ -7,6 +7,8 @@ import fg = require('fast-glob');
 import { guessScope, Proto3ScopeKind, Proto3Scope } from './proto3ScopeGuesser';
 import { Proto3Import } from './proto3Import';
 import { Proto3Primitive } from './proto3Primitive';
+import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
+import { escapeMarkdown, HOVER_COMMANDS, renderTypeHover } from './proto3HoverMarkdown';
 
 interface MessageInfo {
   name: string;
@@ -39,25 +41,39 @@ interface EnumValueInfo {
 }
 
 export class Proto3HoverProvider implements vscode.HoverProvider {
+  constructor(private readonly types: Proto3TypeWorkspace) {}
+
   public async provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
-    _token: vscode.CancellationToken
+    token: vscode.CancellationToken
   ): Promise<vscode.Hover | undefined> {
+    if (token.isCancellationRequested) return undefined;
+    const targetRange = document.getWordRangeAtPosition(position, /[\w.]+/);
+    if (!targetRange) return undefined;
+    const targetWord = document.getText(targetRange);
+    const index = this.types.getIndex(document);
+    if (index) {
+      const type = await this.types.resolveAt(document, position, token);
+      if (token.isCancellationRequested) return undefined;
+      if (type) {
+        const markdown = new vscode.MarkdownString(renderTypeHover(type));
+        markdown.isTrusted = { enabledCommands: HOVER_COMMANDS };
+        return new vscode.Hover(markdown, targetRange);
+      }
+    }
+
     const scope = guessScope(document, position.line);
     if (scope.kind === Proto3ScopeKind.Comment) {
       return undefined;
     }
 
-    const targetRange = document.getWordRangeAtPosition(position, /[\w.]+/) as vscode.Range;
-    const targetWord = document.getText(targetRange);
-
-    if (!targetWord) {
-      return undefined;
-    }
-
     // Check if we are hovering over the definition of the current scope
-    if ((scope.kind === Proto3ScopeKind.Message || scope.kind === Proto3ScopeKind.Enum) && scope.name === targetWord) {
+    if (
+      !index &&
+      (scope.kind === Proto3ScopeKind.Message || scope.kind === Proto3ScopeKind.Enum) &&
+      scope.name === targetWord
+    ) {
       let fullName = scope.name;
       let parent = scope.parent;
       while (parent && parent.kind !== Proto3ScopeKind.Proto) {
@@ -104,6 +120,8 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     ];
 
     for (const context of contexts) {
+      // A valid index is authoritative; a short-name fallback could select an unrelated type.
+      if (index) break;
       const regex = new RegExp(context, 'i');
       if (regex.test(lineText)) {
         const fullPath = this.resolveTypePath(scope, targetWord);
@@ -128,9 +146,11 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     }
 
     // General message/enum definition lookup
-    const info = await this.getMessageOrEnumInfo(document, targetWord);
-    if (info) {
-      return this.createHoverForType(info);
+    if (!index) {
+      const info = await this.getMessageOrEnumInfo(document, targetWord);
+      if (info) {
+        return this.createHoverForType(info);
+      }
     }
 
     return undefined;
@@ -138,21 +158,21 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
 
   private getPrimitiveTypeHover(type: string): vscode.Hover {
     const primitiveDocs: { [key: string]: string } = {
-      'double': '64-bit floating point number',
-      'float': '32-bit floating point number',
-      'int32': '32-bit signed integer',
-      'int64': '64-bit signed integer',
-      'uint32': '32-bit unsigned integer',
-      'uint64': '64-bit unsigned integer',
-      'sint32': '32-bit signed integer (ZigZag encoding)',
-      'sint64': '64-bit signed integer (ZigZag encoding)',
-      'fixed32': '32-bit unsigned integer (fixed-length)',
-      'fixed64': '64-bit unsigned integer (fixed-length)',
-      'sfixed32': '32-bit signed integer (fixed-length)',
-      'sfixed64': '64-bit signed integer (fixed-length)',
-      'bool': 'Boolean value (true/false)',
-      'string': 'UTF-8 encoded string',
-      'bytes': 'Arbitrary byte sequence'
+      double: '64-bit floating point number',
+      float: '32-bit floating point number',
+      int32: '32-bit signed integer',
+      int64: '64-bit signed integer',
+      uint32: '32-bit unsigned integer',
+      uint64: '64-bit unsigned integer',
+      sint32: '32-bit signed integer (ZigZag encoding)',
+      sint64: '64-bit signed integer (ZigZag encoding)',
+      fixed32: '32-bit unsigned integer (fixed-length)',
+      fixed64: '64-bit unsigned integer (fixed-length)',
+      sfixed32: '32-bit signed integer (fixed-length)',
+      sfixed64: '64-bit signed integer (fixed-length)',
+      bool: 'Boolean value (true/false)',
+      string: 'UTF-8 encoded string',
+      bytes: 'Arbitrary byte sequence',
     };
 
     const doc = primitiveDocs[type] || 'Protocol buffer primitive type';
@@ -162,7 +182,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     return new vscode.Hover(md);
   }
 
-  private async getImportHover(importFileName: string, document: vscode.TextDocument): Promise<vscode.Hover | undefined> {
+  private async getImportHover(
+    importFileName: string,
+    document: vscode.TextDocument
+  ): Promise<vscode.Hover | undefined> {
     const workspaceFolder = vscode.workspace.getWorkspaceFolder(document.uri);
     const { Proto3Configuration } = await import('./proto3Configuration');
     const config = Proto3Configuration.Instance(workspaceFolder);
@@ -196,7 +219,7 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
           md.appendMarkdown(`**Path:** \`${importPath}\``);
 
           return new vscode.Hover(md);
-        } catch (error) {
+        } catch {
           return undefined;
         }
       }
@@ -211,9 +234,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
 
     let current: Proto3Scope | null = scope;
     while (current) {
-      const found = current.children.find(child =>
-        (child.kind === Proto3ScopeKind.Message || child.kind === Proto3ScopeKind.Enum) &&
-        child.name === firstPart
+      const found = current.children.find(
+        child =>
+          (child.kind === Proto3ScopeKind.Message || child.kind === Proto3ScopeKind.Enum) &&
+          child.name === firstPart
       );
 
       if (found) {
@@ -237,7 +261,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     return undefined;
   }
 
-  private async getMessageOrEnumInfo(document: vscode.TextDocument, targetName: string): Promise<MessageInfo | EnumInfo | undefined> {
+  private async getMessageOrEnumInfo(
+    document: vscode.TextDocument,
+    targetName: string
+  ): Promise<MessageInfo | EnumInfo | undefined> {
     const searchPaths = Proto3Import.getImportedFilePathsOnDocument(document);
     const files = [document.uri.fsPath, ...(await fg(searchPaths))];
 
@@ -260,7 +287,11 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
 
     for (const file of uniqueFiles) {
       try {
-        const content = fs.readFileSync(file, 'utf-8');
+        const openDocument = vscode.workspace.textDocuments.find(open => open.uri.fsPath === file);
+        const content =
+          file === document.uri.fsPath
+            ? document.getText()
+            : (openDocument?.getText() ?? fs.readFileSync(file, 'utf-8'));
 
         // Extract package name from the file
         const packageMatch = content.match(/package\s+([^;]+);/);
@@ -301,14 +332,19 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
                   let found = true;
                   for (let i = 1; i < matchParts.length; i++) {
                     const nextName = matchParts[i];
-                    if ('nestedMessages' in info) { // It's a message
-                      const nestedMsg: MessageInfo | undefined = info.nestedMessages.find(m => m.name === nextName);
+                    if ('nestedMessages' in info) {
+                      // It's a message
+                      const nestedMsg: MessageInfo | undefined = info.nestedMessages.find(
+                        m => m.name === nextName
+                      );
                       if (nestedMsg) {
                         // Create a copy with full name
                         info = { ...nestedMsg, name: `${info.name}.${nestedMsg.name}` };
                         continue;
                       }
-                      const nestedEnum: EnumInfo | undefined = info.nestedEnums.find(e => e.name === nextName);
+                      const nestedEnum: EnumInfo | undefined = info.nestedEnums.find(
+                        e => e.name === nextName
+                      );
                       if (nestedEnum) {
                         // Create a copy with full name
                         info = { ...nestedEnum, name: `${info.name}.${nestedEnum.name}` };
@@ -338,13 +374,16 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
               const fullName = packageName ? `${packageName}.${enumName}` : enumName;
 
               // Check if this matches our target (either by simple name or full qualified name)
-              if ((enumName === matchRoot || fullName === targetName || fullName === matchRoot) && matchParts.length === 1) {
+              if (
+                (enumName === matchRoot || fullName === targetName || fullName === matchRoot) &&
+                matchParts.length === 1
+              ) {
                 return await this.parseEnum(enumName, content);
               }
             }
           }
         }
-      } catch (error) {
+      } catch {
         // Skip files that can't be read
         continue;
       }
@@ -359,12 +398,14 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       fields: [],
       nestedMessages: [],
       nestedEnums: [],
-      rawSource: ''
+      rawSource: '',
     };
 
     // Extract the raw source code for this message
     // We need to handle nested braces manually instead of using a simple regex
-    const startRegex = new RegExp(`((?:\\/\\/.*\\n|\\/\\*[\\s\\S]*?\\*\\/\\s*)*)\\s*message\\s+${messageName}\\s*\\{`);
+    const startRegex = new RegExp(
+      `((?:\\/\\/.*\\n|\\/\\*[\\s\\S]*?\\*\\/\\s*)*)\\s*message\\s+${messageName}\\s*\\{`
+    );
     const startMatch = startRegex.exec(content);
 
     if (startMatch) {
@@ -396,7 +437,13 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
         const commentMatch = commentPart.match(/(\/\/.*|\/\*[\s\S]*?\*\/)/g);
         if (commentMatch) {
           message.comment = commentMatch
-            .map(c => c.replace(/^\/\/\s?/, '').replace(/^\/\*\s?/, '').replace(/\s?\*\/$/, '').trim())
+            .map(c =>
+              c
+                .replace(/^\/\/\s?/, '')
+                .replace(/^\/\*\s?/, '')
+                .replace(/\s?\*\/$/, '')
+                .trim()
+            )
             .join('\n');
         }
 
@@ -404,84 +451,97 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
         // Split by lines and process each line
         const bodyContent = content.substring(openBraceIndex + 1, endIndex);
         const lines = bodyContent.split('\n');
-      let pendingComments: string[] = [];
-      let braceDepth = 0; // Track nesting depth to skip nested message/enum fields
+        let pendingComments: string[] = [];
+        let braceDepth = 0; // Track nesting depth to skip nested message/enum fields
 
-      for (let i = 0; i < lines.length; i++) {
-        const line = lines[i];
-        const trimmedLine = line.trim();
+        for (let i = 0; i < lines.length; i++) {
+          const line = lines[i];
+          const trimmedLine = line.trim();
 
-        // Collect comments that appear on separate lines (only at depth 0)
-        if (trimmedLine.startsWith('//') && braceDepth === 0) {
-          const comment = trimmedLine.substring(2).trim();
-          if (comment) {
-            pendingComments.push(comment);
-          }
-        } else if (!trimmedLine || trimmedLine === '{' || trimmedLine === '}') {
-          // Reset comments when we encounter empty lines or braces
-          if (braceDepth === 0) {
-            pendingComments = [];
-          }
-        } else if (braceDepth === 0) {
-          // Check for nested message
-          const nestedMessageMatch = trimmedLine.match(/^message\s+(\w+)\s*\{/);
-          const nestedEnumMatch = trimmedLine.match(/^enum\s+(\w+)\s*\{/);
-
-          if (nestedMessageMatch) {
-            const nestedName = nestedMessageMatch[1];
-            const nestedInfo = await this.parseMessage(nestedName, bodyContent);
-            message.nestedMessages.push(nestedInfo);
-            pendingComments = [];
-          } else if (nestedEnumMatch) {
-            const nestedName = nestedEnumMatch[1];
-            const nestedInfo = await this.parseEnum(nestedName, bodyContent);
-            message.nestedEnums.push(nestedInfo);
-            pendingComments = [];
-          } else {
-            // Only parse fields at the top level (depth 0)
-            // Try to match field with optional label and comment
-            // This regex matches: [label] map<key, value>|type name = number [options] ; // comment
-            // Use trimmedLine to avoid issues with CRLF line endings
-            const fieldMatch = trimmedLine.match(/^\s*(optional|required|repeated)?\s*(?:(map)\s*<\s*([^<>]+)\s*,\s*([^<>]+)\s*>|(\w+(?:\.\w+)*))\s+(\w+)\s*=\s*(\d+)(?:\s*\[([\s\w=,]+)\])?\s*;(?:\s*\/\/\s*(.*))?$/);
-            if (fieldMatch) {
-              const [, label, mapKeyword, mapKey, mapValue, regularType, name, number, options, inlineComment] = fieldMatch;
-              let type: string;
-              if (mapKeyword && mapKey && mapValue) {
-                type = `map<${mapKey}, ${mapValue}>`;
-              } else {
-                type = regularType || '';
-              }
-
-              // Combine pending comments (from preceding lines) with inline comment
-              const allComments = [...pendingComments];
-              if (inlineComment) {
-                allComments.push(inlineComment.trim());
-              }
-
-              message.fields.push({
-                name,
-                type,
-                number: parseInt(number),
-                label: label || undefined,
-                comment: allComments.length > 0 ? allComments.join('\n') : undefined
-              });
-
-              // Reset pending comments after using them
-              pendingComments = [];
-            } else {
-              // Reset comments if the line doesn't contain a field
+          // Collect comments that appear on separate lines (only at depth 0)
+          if (trimmedLine.startsWith('//') && braceDepth === 0) {
+            const comment = trimmedLine.substring(2).trim();
+            if (comment) {
+              pendingComments.push(comment);
+            }
+          } else if (!trimmedLine || trimmedLine === '{' || trimmedLine === '}') {
+            // Reset comments when we encounter empty lines or braces
+            if (braceDepth === 0) {
               pendingComments = [];
             }
-          }
-        }
+          } else if (braceDepth === 0) {
+            // Check for nested message
+            const nestedMessageMatch = trimmedLine.match(/^message\s+(\w+)\s*\{/);
+            const nestedEnumMatch = trimmedLine.match(/^enum\s+(\w+)\s*\{/);
 
-        // Track brace depth to detect nested messages/enums
-        // Update depth AFTER processing the line to correctly handle fields before nested structures
-        const openBraces = (line.match(/\{/g) || []).length;
-        const closeBraces = (line.match(/\}/g) || []).length;
-        braceDepth += openBraces - closeBraces;
+            if (nestedMessageMatch) {
+              const nestedName = nestedMessageMatch[1];
+              const nestedInfo = await this.parseMessage(nestedName, bodyContent);
+              message.nestedMessages.push(nestedInfo);
+              pendingComments = [];
+            } else if (nestedEnumMatch) {
+              const nestedName = nestedEnumMatch[1];
+              const nestedInfo = await this.parseEnum(nestedName, bodyContent);
+              message.nestedEnums.push(nestedInfo);
+              pendingComments = [];
+            } else {
+              // Only parse fields at the top level (depth 0)
+              // Try to match field with optional label and comment
+              // This regex matches: [label] map<key, value>|type name = number [options] ; // comment
+              // Use trimmedLine to avoid issues with CRLF line endings
+              const fieldMatch = trimmedLine.match(
+                /^\s*(optional|required|repeated)?\s*(?:(map)\s*<\s*([^<>]+)\s*,\s*([^<>]+)\s*>|(\w+(?:\.\w+)*))\s+(\w+)\s*=\s*(\d+)(?:\s*\[([\s\w=,]+)\])?\s*;(?:\s*\/\/\s*(.*))?$/
+              );
+              if (fieldMatch) {
+                const [
+                  ,
+                  label,
+                  mapKeyword,
+                  mapKey,
+                  mapValue,
+                  regularType,
+                  name,
+                  number,
+                  _options,
+                  inlineComment,
+                ] = fieldMatch;
+                let type: string;
+                if (mapKeyword && mapKey && mapValue) {
+                  type = `map<${mapKey}, ${mapValue}>`;
+                } else {
+                  type = regularType || '';
+                }
+
+                // Combine pending comments (from preceding lines) with inline comment
+                const allComments = [...pendingComments];
+                if (inlineComment) {
+                  allComments.push(inlineComment.trim());
+                }
+
+                message.fields.push({
+                  name,
+                  type,
+                  number: parseInt(number),
+                  label: label || undefined,
+                  comment: allComments.length > 0 ? allComments.join('\n') : undefined,
+                });
+
+                // Reset pending comments after using them
+                pendingComments = [];
+              } else {
+                // Reset comments if the line doesn't contain a field
+                pendingComments = [];
+              }
+            }
+          }
+
+          // Track brace depth to detect nested messages/enums
+          // Update depth AFTER processing the line to correctly handle fields before nested structures
+          const openBraces = (line.match(/\{/g) || []).length;
+          const closeBraces = (line.match(/\}/g) || []).length;
+          braceDepth += openBraces - closeBraces;
+        }
       }
-    }
     }
 
     return message;
@@ -491,11 +551,14 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     const enumInfo: EnumInfo = {
       name: enumName,
       values: [],
-      rawSource: ''
+      rawSource: '',
     };
 
     // Extract the raw source code for this enum
-    const enumRegex = new RegExp(`((?:\\/\\/.*\\n|\\/\\*[\\s\\S]*?\\*\\/\\s*)*)\\s*enum\\s+${enumName}\\s*\\{([\\s\\S]*?)\\n\\s*\\}`, 'g');
+    const enumRegex = new RegExp(
+      `((?:\\/\\/.*\\n|\\/\\*[\\s\\S]*?\\*\\/\\s*)*)\\s*enum\\s+${enumName}\\s*\\{([\\s\\S]*?)\\n\\s*\\}`,
+      'g'
+    );
     const match = enumRegex.exec(content);
 
     if (match) {
@@ -504,7 +567,13 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       const commentMatch = match[1].match(/(\/\/.*|\/\*[\s\S]*?\*\/)/g);
       if (commentMatch) {
         enumInfo.comment = commentMatch
-          .map(c => c.replace(/^\/\/\s?/, '').replace(/^\/\*\s?/, '').replace(/\s?\*\/$/, '').trim())
+          .map(c =>
+            c
+              .replace(/^\/\/\s?/, '')
+              .replace(/^\/\*\s?/, '')
+              .replace(/\s?\*\/$/, '')
+              .trim()
+          )
           .join('\n');
       }
 
@@ -541,7 +610,7 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
             enumInfo.values.push({
               name,
               number: parseInt(number),
-              comment: allComments.length > 0 ? allComments.join('\n') : undefined
+              comment: allComments.length > 0 ? allComments.join('\n') : undefined,
             });
 
             // Reset pending comments after using them
@@ -559,14 +628,13 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
 
   private createHoverForType(info: MessageInfo | EnumInfo): vscode.Hover {
     const md = new vscode.MarkdownString();
-    md.isTrusted = true; // Enable HTML support for styling
 
     if ('fields' in info) {
       // Message
       md.appendMarkdown(`**message ${info.name}**\n\n`);
 
       if (info.comment) {
-        md.appendMarkdown(`${info.comment}\n\n`);
+        md.appendMarkdown(`${escapeMarkdown(info.comment)}\n\n`);
       }
 
       if (info.fields.length > 0) {
@@ -577,9 +645,14 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
             // Convert multi-line comments to proper markdown format
             // Use space for replace line breaks in HTML span to keep it inside the comment block
             const formattedComment = field.comment.includes('\n')
-              ? field.comment.split('\n').filter(line => line.trim()).join(' ')
+              ? field.comment
+                  .split('\n')
+                  .filter(line => line.trim())
+                  .join(' ')
               : field.comment;
-            md.appendMarkdown(`- \`${field.name}: ${label}${field.type}\` = ${field.number}; *// ${formattedComment}*\n`);
+            md.appendMarkdown(
+              `- \`${field.name}: ${label}${field.type}\` = ${field.number}; *// ${escapeMarkdown(formattedComment)}*\n`
+            );
           } else {
             md.appendMarkdown(`- \`${field.name}: ${label}${field.type}\` = ${field.number};\n`);
           }
@@ -589,7 +662,7 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       if (info.nestedMessages.length > 0) {
         md.appendMarkdown('\n**Nested Messages:**\n');
         for (const nested of info.nestedMessages) {
-          const nestedComment = nested.comment ? ` *// ${nested.comment}*` : '';
+          const nestedComment = nested.comment ? ` *// ${escapeMarkdown(nested.comment)}*` : '';
           md.appendMarkdown(`- \`${nested.name}\`${nestedComment}\n`);
         }
       }
@@ -597,7 +670,7 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       if (info.nestedEnums.length > 0) {
         md.appendMarkdown('\n**Nested Enums:**\n');
         for (const nested of info.nestedEnums) {
-          const nestedComment = nested.comment ? ` *// ${nested.comment}*` : '';
+          const nestedComment = nested.comment ? ` *// ${escapeMarkdown(nested.comment)}*` : '';
           md.appendMarkdown(`- \`${nested.name}\`${nestedComment}\n`);
         }
       }
@@ -606,7 +679,7 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       md.appendMarkdown(`**enum ${info.name}**\n\n`);
 
       if (info.comment) {
-        md.appendMarkdown(`${info.comment}\n\n`);
+        md.appendMarkdown(`${escapeMarkdown(info.comment)}\n\n`);
       }
 
       if (info.values.length > 0) {
@@ -616,9 +689,14 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
             // Convert multi-line comments to proper markdown format
             // Use space for replace line breaks in HTML span to keep it inside the comment block
             const formattedComment = value.comment.includes('\n')
-              ? value.comment.split('\n').filter(line => line.trim()).join(' ')
+              ? value.comment
+                  .split('\n')
+                  .filter(line => line.trim())
+                  .join(' ')
               : value.comment;
-            md.appendMarkdown(`- \`${value.name}\` = ${value.number}; *// ${formattedComment}*\n`);
+            md.appendMarkdown(
+              `- \`${value.name}\` = ${value.number}; *// ${escapeMarkdown(formattedComment)}*\n`
+            );
           } else {
             md.appendMarkdown(`- \`${value.name}\` = ${value.number};\n`);
           }
@@ -631,11 +709,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
 
   private createHoverForEnumValue(enumInfo: EnumInfo, enumValue: EnumValueInfo): vscode.Hover {
     const md = new vscode.MarkdownString();
-    md.isTrusted = true;
 
     md.appendMarkdown(`\`${enumValue.name}\` = ${enumValue.number}`);
     if (enumValue.comment) {
-      md.appendMarkdown(` *// ${enumValue.comment}*`);
+      md.appendMarkdown(` *// ${escapeMarkdown(enumValue.comment)}*`);
     }
     md.appendMarkdown('\n\n');
     md.appendMarkdown(`Enum: \`${enumInfo.name}\``);
@@ -643,12 +720,15 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     return new vscode.Hover(md);
   }
 
-  private async getContainingMessage(document: vscode.TextDocument, line: number): Promise<MessageInfo | undefined> {
+  private async getContainingMessage(
+    document: vscode.TextDocument,
+    line: number
+  ): Promise<MessageInfo | undefined> {
     const content = document.getText();
     const lines = content.split('\n');
 
     // Find the message that contains this line
-    let messageStack: { name: string, depth: number }[] = [];
+    const messageStack: { name: string; depth: number }[] = [];
     let currentDepth = 0;
 
     for (let i = 0; i <= line; i++) {
@@ -669,7 +749,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
       currentDepth += openBraces - closeBraces;
 
       // Check if we closed a message
-      while (messageStack.length > 0 && currentDepth <= messageStack[messageStack.length - 1].depth) {
+      while (
+        messageStack.length > 0 &&
+        currentDepth <= messageStack[messageStack.length - 1].depth
+      ) {
         messageStack.pop();
       }
     }
@@ -682,7 +765,10 @@ export class Proto3HoverProvider implements vscode.HoverProvider {
     return undefined;
   }
 
-  private async getContainingEnum(document: vscode.TextDocument, line: number): Promise<EnumInfo | undefined> {
+  private async getContainingEnum(
+    document: vscode.TextDocument,
+    line: number
+  ): Promise<EnumInfo | undefined> {
     const content = document.getText();
     const lines = content.split('\n');
 

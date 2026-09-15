@@ -14,8 +14,13 @@ import { Proto3DocumentSymbolProvider } from './proto3SymbolProvider';
 import { Proto3RenameProvider } from './proto3Rename';
 import { Proto3RenumberCommand } from './proto3Renumber';
 import { Proto3HoverProvider } from './proto3Hover';
+import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
+import { Proto3ReferenceProvider } from './proto3Reference';
+import { registerTypeNavigation } from './proto3Navigation';
 
 export function activate(ctx: vscode.ExtensionContext): void {
+  const typeWorkspace = new Proto3TypeWorkspace();
+  ctx.subscriptions.push(typeWorkspace, registerTypeNavigation(typeWorkspace));
   ctx.subscriptions.push(
     vscode.languages.registerCompletionItemProvider(
       PROTO3_MODE,
@@ -28,7 +33,13 @@ export function activate(ctx: vscode.ExtensionContext): void {
     vscode.languages.registerDefinitionProvider(PROTO3_MODE, new Proto3DefinitionProvider())
   );
   ctx.subscriptions.push(
-    vscode.languages.registerHoverProvider(PROTO3_MODE, new Proto3HoverProvider())
+    vscode.languages.registerHoverProvider(PROTO3_MODE, new Proto3HoverProvider(typeWorkspace))
+  );
+  ctx.subscriptions.push(
+    vscode.languages.registerReferenceProvider(
+      PROTO3_MODE,
+      new Proto3ReferenceProvider(typeWorkspace)
+    )
   );
   ctx.subscriptions.push(
     vscode.languages.registerRenameProvider(PROTO3_MODE, new Proto3RenameProvider())
