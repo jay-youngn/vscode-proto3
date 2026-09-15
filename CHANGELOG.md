@@ -1,5 +1,11 @@
 # Release Notes
 
+## 1.0.5
+
+- Add clickable nested message and enum hover summaries with field and value counts.
+- Add direct field and RPC reference search via Shift+F12 or Cmd/Ctrl+click on type declarations.
+- Improve type resolution across imports and nested scopes, including unsaved edits and multi-root workspaces.
+
 ## 1.0.4
 
 - Added getMergedProtocolOptions() method - Merges configurations based on priorities:
