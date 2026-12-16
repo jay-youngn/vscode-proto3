@@ -1,5 +1,11 @@
 # Release Notes
 
+## 1.0.6
+
+- Reduce download size and startup overhead by bundling the extension and its dependencies into a single JavaScript file.
+- Exclude tests, coverage reports, and source maps from the VSIX package.
+- Validate the package contents and test the packaged extension in an isolated VS Code instance before release.
+
 ## 1.0.5
 
 - Add clickable nested message and enum hover summaries with field and value counts.
