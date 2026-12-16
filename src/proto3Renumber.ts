@@ -6,6 +6,7 @@ import {
   findEnclosingBlock,
   ProtoBlock,
   NumericEdit,
+  RenumberError,
 } from './proto3RenumberLogic';
 
 export class Proto3RenumberCommand {
@@ -21,39 +22,63 @@ export class Proto3RenumberCommand {
       return;
     }
 
-    const block = this.findBlock(document, editor.selection.active);
-    if (!block) {
-      vscode.window.showWarningMessage(
-        'proto3: Place the cursor inside a message or enum to renumber.'
-      );
-      return;
+    try {
+      const version = document.version;
+      const block = this.findBlock(document, editor.selection.active);
+      if (!block) {
+        vscode.window.showWarningMessage(
+          'proto3: Place the cursor inside a message or enum to renumber.'
+        );
+        return;
+      }
+
+      const sourceText = document.getText();
+      const replacements =
+        block.type === 'enum'
+          ? computeEnumEdits(sourceText, block)
+          : computeMessageEdits(sourceText, block);
+
+      if (replacements.length === 0) {
+        vscode.window.setStatusBarMessage(
+          'proto3: Nothing to renumber in the current scope.',
+          4000
+        );
+        return;
+      }
+
+      if (document.version !== version) {
+        throw new RenumberError('The document changed before renumbering. Please try again.');
+      }
+      const applied = await editor.edit(editBuilder => {
+        replacements
+          .map(replacement => this.toTextEdit(document, replacement))
+          .forEach(edit => editBuilder.replace(edit.range, edit.newText));
+      });
+      if (!applied) {
+        throw new RenumberError('The editor could not apply the renumber operation.');
+      }
+
+      const noun = block.type === 'enum' ? 'enum values' : 'fields';
+      vscode.window.setStatusBarMessage(`proto3: Renumbered ${noun} in the current scope.`, 4000);
+    } catch (error) {
+      this.reportError(error);
     }
-
-    const sourceText = document.getText();
-    const replacements =
-      block.type === 'enum'
-        ? computeEnumEdits(sourceText, block)
-        : computeMessageEdits(sourceText, block);
-
-    if (replacements.length === 0) {
-      vscode.window.setStatusBarMessage('proto3: Nothing to renumber in the current scope.', 4000);
-      return;
-    }
-
-    await editor.edit(editBuilder => {
-      replacements
-        .map(replacement => this.toTextEdit(document, replacement))
-        .forEach(edit => editBuilder.replace(edit.range, edit.newText));
-    });
-
-    const noun = block.type === 'enum' ? 'enum values' : 'fields';
-    vscode.window.setStatusBarMessage(`proto3: Renumbered ${replacements.length} ${noun}.`, 4000);
   }
 
   public static getDocumentTextEdits(document: vscode.TextDocument): vscode.TextEdit[] {
-    return computeDocumentRenumberEdits(document.getText()).map(edit =>
-      this.toWorkspaceTextEdit(document, edit)
-    );
+    try {
+      return computeDocumentRenumberEdits(document.getText()).map(edit =>
+        this.toWorkspaceTextEdit(document, edit)
+      );
+    } catch (error) {
+      this.reportError(error);
+      return [];
+    }
+  }
+
+  private static reportError(error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    vscode.window.showWarningMessage(`proto3: Renumbering cancelled. ${detail}`);
   }
 
   private static findBlock(

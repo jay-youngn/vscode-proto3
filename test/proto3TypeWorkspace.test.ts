@@ -501,13 +501,11 @@ suite('Proto include path parsing', () => {
         'file:///second/caller.proto'
       ),
       [
-        'file:///second/target.proto',
         'file:///second/schema/target.proto',
         'file:///second/includes/target.proto',
         'file:///first/target.proto',
         'file:///configured/target.proto',
         'file:///second/shared/target.proto',
-        'file:///external/target.proto',
       ]
     );
     assert.deepStrictEqual(
@@ -585,10 +583,7 @@ suite('Proto include path parsing', () => {
         'types.proto',
         'vscode-remote://ssh-remote+example/workspace/sub/caller.proto'
       ),
-      [
-        'vscode-remote://ssh-remote+example/workspace/types.proto',
-        'vscode-remote://ssh-remote+example/workspace/sub/types.proto',
-      ]
+      ['vscode-remote://ssh-remote+example/workspace/types.proto']
     );
   });
 });

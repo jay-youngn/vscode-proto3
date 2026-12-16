@@ -1,15 +1,15 @@
 'use strict';
 
-import * as path from 'path';
+import { formatter } from './proto3Formatter';
 
 import vscode = require('vscode');
-import cp = require('child_process');
+
 import { Proto3CompletionItemProvider } from './proto3Suggest';
 import { Proto3LanguageDiagnosticProvider } from './proto3Diagnostic';
-import { Proto3Compiler } from './proto3Compiler';
+import { compileAll, compileDocument } from './proto3Compiler';
 import { PROTO3_MODE } from './proto3Mode';
 import { Proto3DefinitionProvider } from './proto3Definition';
-import { Proto3Configuration } from './proto3Configuration';
+import { getProject } from './proto3Configuration';
 import { Proto3DocumentSymbolProvider } from './proto3SymbolProvider';
 import { Proto3RenameProvider } from './proto3Rename';
 import { Proto3RenumberCommand } from './proto3Renumber';
@@ -20,14 +20,10 @@ import { registerTypeNavigation } from './proto3Navigation';
 
 export function activate(ctx: vscode.ExtensionContext): void {
   const typeWorkspace = new Proto3TypeWorkspace();
-  ctx.subscriptions.push(typeWorkspace, registerTypeNavigation(typeWorkspace));
+  const completion = new Proto3CompletionItemProvider(typeWorkspace);
+  ctx.subscriptions.push(typeWorkspace, completion, registerTypeNavigation(typeWorkspace));
   ctx.subscriptions.push(
-    vscode.languages.registerCompletionItemProvider(
-      PROTO3_MODE,
-      new Proto3CompletionItemProvider(),
-      '.',
-      '"'
-    )
+    vscode.languages.registerCompletionItemProvider(PROTO3_MODE, completion, '.', '"', "'", '/')
   );
   ctx.subscriptions.push(
     vscode.languages.registerDefinitionProvider(
@@ -45,12 +41,19 @@ export function activate(ctx: vscode.ExtensionContext): void {
     )
   );
   ctx.subscriptions.push(
-    vscode.languages.registerRenameProvider(PROTO3_MODE, new Proto3RenameProvider())
+    vscode.languages.registerRenameProvider(PROTO3_MODE, new Proto3RenameProvider(typeWorkspace))
   );
 
   const diagnosticProvider = new Proto3LanguageDiagnosticProvider();
 
-  vscode.languages.registerDocumentSymbolProvider('proto3', new Proto3DocumentSymbolProvider());
+  ctx.subscriptions.push(
+    diagnosticProvider,
+    vscode.languages.registerDocumentSymbolProvider('proto3', new Proto3DocumentSymbolProvider()),
+    vscode.languages.registerDocumentFormattingEditProvider('proto3', formatter),
+    vscode.workspace.onDidChangeConfiguration(event => {
+      if (event.affectsConfiguration('protoc')) diagnosticProvider.clear();
+    })
+  );
 
   ctx.subscriptions.push(
     vscode.workspace.onWillSaveTextDocument(event => {
@@ -58,8 +61,7 @@ export function activate(ctx: vscode.ExtensionContext): void {
         return;
       }
 
-      const workspaceFolder = vscode.workspace.getWorkspaceFolder(event.document.uri);
-      if (!Proto3Configuration.Instance(workspaceFolder).renumberOnSave()) {
+      if (!getProject(event.document.uri).renumberOnSave) {
         return;
       }
 
@@ -72,102 +74,55 @@ export function activate(ctx: vscode.ExtensionContext): void {
     })
   );
 
-  vscode.workspace.onDidSaveTextDocument(event => {
-    if (event.languageId == 'proto3') {
-      const workspaceFolder = vscode.workspace.getWorkspaceFolder(event.uri);
-      const compiler = new Proto3Compiler(workspaceFolder);
-      diagnosticProvider.createDiagnostics(event, compiler);
-      if (Proto3Configuration.Instance(workspaceFolder).compileOnSave()) {
-        compiler.compileActiveProto();
-      }
-    }
-  });
-
   ctx.subscriptions.push(
+    vscode.workspace.onDidSaveTextDocument(async doc => {
+      if (doc.languageId !== 'proto3' || doc.uri.scheme !== 'file') return;
+      const project = getProject(doc.uri);
+      await Promise.all([
+        project.validateOnSave && diagnosticProvider.validate(doc),
+        project.compileOnSave && compileDocument(doc),
+      ]);
+    }),
     vscode.commands.registerCommand('proto3.compile.one', () => {
-      const currentFile = vscode.window.activeTextEditor?.document;
-      if (!currentFile) {
-        return;
-      }
-      const workspaceFolder = vscode.workspace.getWorkspaceFolder(currentFile.uri);
-      const compiler = new Proto3Compiler(workspaceFolder);
-      compiler.compileActiveProto();
-    })
+      const doc = vscode.window.activeTextEditor?.document;
+      if (doc?.languageId === 'proto3') return compileDocument(doc);
+      return vscode.window.showWarningMessage('Open a Proto file to compile.');
+    }),
+    vscode.commands.registerCommand('proto3.compile.all', async () => {
+      const current = vscode.window.activeTextEditor?.document.uri;
+      const folders = vscode.workspace.workspaceFolders;
+      const folder =
+        (current && vscode.workspace.getWorkspaceFolder(current)) ??
+        (folders?.length === 1 ? folders[0] : await vscode.window.showWorkspaceFolderPick());
+      if (folder) await compileAll(folder.uri);
+    }),
+    vscode.commands.registerCommand('proto3.renumber.scope', () => Proto3RenumberCommand.run())
   );
-
-  ctx.subscriptions.push(
-    vscode.commands.registerCommand('proto3.compile.all', () => {
-      const currentFile = vscode.window.activeTextEditor?.document;
-      if (!currentFile) {
-        return;
-      }
-      const workspaceFolder = vscode.workspace.getWorkspaceFolder(currentFile.uri);
-      const compiler = new Proto3Compiler(workspaceFolder);
-      compiler.compileAllProtos();
-    })
-  );
-
-  ctx.subscriptions.push(
-    vscode.commands.registerCommand('proto3.renumber.scope', () => {
-      Proto3RenumberCommand.run();
-    })
-  );
-
-  //console.log('Congratulations, your extension "vscode-pb3" is now active!');
 
   if (PROTO3_MODE.language) {
-    vscode.languages.setLanguageConfiguration(PROTO3_MODE.language, {
-      indentationRules: {
-        // ^(.*\*/)?\s*\}.*$
-        decreaseIndentPattern: /^(.*\*\/)?\s*\}.*$/,
-        // ^.*\{[^}'']*$
-        increaseIndentPattern: /^.*\{[^}'']*$/,
-      },
-      wordPattern:
-        /(-?\d*\.\d\w*)|([^\`\~\!\@\#\%\^\&\*\(\)\-\=\+\[\{\]\}\\\|\;\:\'\"\,\.\<\>\/\?\s]+)(\.proto){0,1}/g,
-      comments: {
-        lineComment: '//',
-        blockComment: ['/*', '*/'],
-      },
-      brackets: [
-        ['{', '}'],
-        ['[', ']'],
-        ['(', ')'],
-        ['<', '>'],
-      ],
-    });
+    ctx.subscriptions.push(
+      vscode.languages.setLanguageConfiguration(PROTO3_MODE.language, {
+        indentationRules: {
+          // ^(.*\*/)?\s*\}.*$
+          decreaseIndentPattern: /^(.*\*\/)?\s*\}.*$/,
+          // ^.*\{[^}'']*$
+          increaseIndentPattern: /^.*\{[^}'']*$/,
+        },
+        wordPattern:
+          /(-?\d*\.\d\w*)|([^\`\~\!\@\#\%\^\&\*\(\)\-\=\+\[\{\]\}\\\|\;\:\'\"\,\.\<\>\/\?\s]+)(\.proto){0,1}/g,
+        comments: {
+          lineComment: '//',
+          blockComment: ['/*', '*/'],
+        },
+        brackets: [
+          ['{', '}'],
+          ['[', ']'],
+          ['(', ')'],
+          ['<', '>'],
+        ],
+      })
+    );
   }
-
-  vscode.languages.registerDocumentFormattingEditProvider('proto3', {
-    provideDocumentFormattingEdits(document: vscode.TextDocument): vscode.TextEdit[] {
-      const args: string[] = [];
-      const opts: { input: string; cwd?: string } = { input: document.getText() };
-
-      // In order for clang-format to find the correct formatting file we need to have cwd set appropriately
-      switch (document.uri.scheme) {
-        case 'untitled': // File has not yet been saved to disk use workspace path
-          opts.cwd = vscode.workspace.rootPath;
-          args.push(`--assume-filename=untitled.proto`);
-          break;
-        case 'file': // File is on disk use it's directory
-          opts.cwd = path.dirname(document.uri.fsPath);
-          args.push(`--assume-filename=${document.uri.fsPath}`);
-          break;
-      }
-
-      let style = vscode.workspace.getConfiguration('clang-format', document).get<string>('style');
-      style = style && style.trim();
-      if (style) args.push(`-style=${style}`);
-
-      const stdout = cp.execFileSync('clang-format', args, opts);
-      return [
-        new vscode.TextEdit(
-          document.validateRange(new vscode.Range(0, 0, Infinity, Infinity)),
-          stdout ? stdout.toString() : ''
-        ),
-      ];
-    },
-  });
 }
 
 export function deactivate() {

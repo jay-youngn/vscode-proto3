@@ -218,6 +218,219 @@ async function assertNativeUsageDefinition(
   }
 }
 
+async function assertEditing(folder: vscode.WorkspaceFolder) {
+  const w = vscode.workspace;
+  const config = async (options: Record<string, unknown>) =>
+    w
+      .getConfiguration(undefined, folder.uri)
+      .update(
+        'protoc',
+        { validate_on_save: false, ...options },
+        vscode.ConfigurationTarget.WorkspaceFolder
+      );
+  const write = async (name: string, source: string) => {
+    const uri = vscode.Uri.joinPath(folder.uri, name);
+    await fs.mkdir(path.dirname(uri.fsPath), { recursive: true });
+    await fs.writeFile(uri.fsPath, 'syntax="proto3";\n' + source + '\n');
+    return uri;
+  };
+  const save = async (doc: vscode.TextDocument) => {
+    const edit = new vscode.WorkspaceEdit();
+    edit.insert(doc.uri, new vscode.Position(0, 0), '// edit\n');
+    assert.ok(await w.applyEdit(edit));
+    assert.ok(await doc.save());
+  };
+  const execute = vscode.commands.executeCommand;
+  const a = await w.openTextDocument(await write('a.proto', 'package a; message User {}'));
+  const b = await write(
+    'b.proto',
+    'package b; import "a.proto"; message User {} message Pair { .a.User remote=1; User local=2; }'
+  );
+  const rename = async () => {
+    const result = await execute<vscode.WorkspaceEdit>(
+      'vscode.executeDocumentRenameProvider',
+      a.uri,
+      positionOf(a, 'User'),
+      'Person'
+    );
+    assert.strictEqual(result.get(a.uri).length, 1);
+    assert.strictEqual(result.get(b).length, 1);
+    const change = result.get(b)[0];
+    const text = await fs.readFile(b.fsPath, 'utf8');
+    assert.strictEqual(change.range.start.character, text.split('\n')[1].indexOf('User remote'));
+    assert.strictEqual(change.newText, 'Person');
+  };
+  assert.ok(!w.textDocuments.some(d => d.uri.toString() === b.toString()));
+  await rename();
+  await w.openTextDocument(b);
+  await rename();
+  await config({});
+  const doc = await w.openTextDocument(
+    await write(
+      'numbers.proto',
+      'message Numbers { int32 x = 2; reserved 3; string s = 7; }\nenum Id { NONE = 0; OK_7 = 7; }'
+    )
+  );
+  const editor = await vscode.window.showTextDocument(doc);
+  await save(doc);
+  assert.ok(doc.getText().includes('int32 x = 2;'));
+  const at = positionOf(doc, 'int32');
+  editor.selection = new vscode.Selection(at, at);
+  await execute('proto3.renumber.scope');
+  assert.ok(doc.getText().includes('int32 x = 1; reserved 3; string s = 2;'));
+  assert.ok(doc.getText().includes('OK_7 = 7'));
+  await config({ renumber_on_save: true });
+  await save(doc);
+  assert.ok(doc.getText().includes('OK_7 = 1'));
+  const symbols = await execute<vscode.DocumentSymbol[]>(
+    'vscode.executeDocumentSymbolProvider',
+    doc.uri
+  );
+  for (const symbol of symbols.flatMap(s => [s, ...s.children]))
+    assert.strictEqual(doc.getText(symbol.selectionRange), symbol.name);
+  await write('profile.proto', 'package models; message Person { string wrong=1; }');
+  const chosen = await w.openTextDocument(
+    await write('schemas/profile.proto', 'package models; message Person { int32 chosen=1; }')
+  );
+  const caller = await w.openTextDocument(
+    await write(
+      'schemas/use.proto',
+      'package models;\nimport "profile.proto";\nmessage Holder { Person target=1; }'
+    )
+  );
+  await config({ options: ['-I', 'schemas'] });
+  await assertDefinition(caller, 'Person', chosen, 'Person {');
+  const locations = await execute<vscode.Location[]>(
+    'vscode.executeDefinitionProvider',
+    caller.uri,
+    positionOf(caller, 'profile.proto')
+  );
+  assert.strictEqual(locations[0].uri.toString(), chosen.uri.toString());
+  await write('schemas/shared.proto', 'package models; message SharedPayload {}');
+  const partial = await w.openTextDocument(
+    await write('schemas/input.proto', 'package models;\nmessage Example {\n  SharedP\n}')
+  );
+  const list = await execute<vscode.CompletionList>(
+    'vscode.executeCompletionItemProvider',
+    partial.uri,
+    new vscode.Position(3, 9)
+  );
+  const completion = list.items.find(i => i.label === 'SharedPayload');
+  assert.ok(
+    completion?.additionalTextEdits?.some(edit => edit.newText.includes('import "shared.proto";')),
+    'Expected automatic workspace import'
+  );
+  const formatter = process.env.PROTO3_TEST_FORMATTER;
+  if (formatter) {
+    await w
+      .getConfiguration('clang-format', folder.uri)
+      .update('executable', formatter, vscode.ConfigurationTarget.WorkspaceFolder);
+    const edits = await execute<vscode.TextEdit[]>('vscode.executeFormatDocumentProvider', a.uri, {
+      tabSize: 2,
+      insertSpaces: true,
+    });
+    assert.ok(edits?.length, 'Configured formatter must return edits');
+  }
+  const protoc = process.env.PROTO3_TEST_PROTOC;
+  if (!protoc) return;
+  const output = path.join(folder.uri.fsPath, 'out');
+  await fs.mkdir(output);
+  const background = await w.openTextDocument(
+    await write('schemas/background.proto', 'message Background { string id=1; }')
+  );
+  await vscode.window.showTextDocument(caller);
+  await config({
+    path: protoc,
+    validate_on_save: true,
+    compile_on_save: true,
+    build_task: 'Do not run on save',
+    options: ['-I', 'schemas', '--python_out=' + output],
+  });
+  await save(background);
+  await waitFor(
+    () => require('fs').existsSync(path.join(output, 'background_pb2.py')),
+    'Saved document was not compiled'
+  );
+  assert.deepStrictEqual(await fs.readdir(output), ['background_pb2.py']);
+  await config({ path: protoc, validate_on_save: true, options: ['--proto_path=schemas'] });
+  const bad = await w.openTextDocument(
+    await write('schemas/bad.proto', 'message Invalid { Missing value=1; }')
+  );
+  await save(bad);
+  await waitFor(
+    () =>
+      vscode.languages
+        .getDiagnostics(bad.uri)
+        .some(d => d.message.includes('Missing') && d.range.start.line === 2),
+    'Missing validation error'
+  );
+  const unused = await w.openTextDocument(
+    await write('schemas/unused.proto', 'import "profile.proto";\nmessage Unused {}')
+  );
+  await save(unused);
+  await waitFor(
+    () =>
+      vscode.languages
+        .getDiagnostics(unused.uri)
+        .some(d => d.severity === vscode.DiagnosticSeverity.Warning),
+    'Missing unused import warning'
+  );
+  await config({});
+  await waitFor(
+    () => vscode.languages.getDiagnostics(bad.uri).length === 0,
+    'Validation was not cleared'
+  );
+  await write('batch/input.proto', 'message Batch {}');
+  await write('batch/memo.txt', 'message Memo {}');
+  await config({
+    path: protoc,
+    options: ['--proto_path=batch', '--python_out=' + output],
+    compile_all_path: 'batch',
+    use_absolute_path: true,
+  });
+  await execute('proto3.compile.all');
+  assert.deepStrictEqual((await fs.readdir(output)).sort(), ['background_pb2.py', 'input_pb2.py']);
+  await write('batch/relative.proto', 'message Relative {}');
+  await config({
+    path: protoc,
+    options: ['-I', 'batch', '--python_out=' + output],
+    compile_all_path: 'batch',
+  });
+  await execute('proto3.compile.all');
+  await fs.access(path.join(output, 'relative_pb2.py'));
+  const taskName = 'Test Proto Task';
+  const taskFile = path.join(folder.uri.fsPath, '.vscode', 'tasks.json');
+  await fs.writeFile(
+    taskFile,
+    JSON.stringify({
+      version: '2.0.0',
+      tasks: [
+        {
+          label: taskName,
+          type: 'process',
+          command: protoc,
+          args: ['--version'],
+          problemMatcher: [],
+        },
+      ],
+    })
+  );
+  await config({ build_task: taskName });
+  let launched = 0;
+  const observer = vscode.tasks.onDidStartTask(event => {
+    if (event.execution.task.name === taskName) launched++;
+  });
+  try {
+    await save(background);
+    await execute('proto3.compile.all');
+    await waitFor(() => launched > 0, 'Manual Compile All did not start configured Task');
+    assert.strictEqual(launched, 1);
+  } finally {
+    observer.dispose();
+  }
+  console.log('PROTO3_TOOLCHAIN_SUCCESS');
+}
+
 // Invoked only by --extensionTestsPath, so ordinary Mocha tests never require vscode.
 export async function run(): Promise<void> {
   const folder = vscode.workspace.workspaceFolders?.[0];
@@ -436,6 +649,7 @@ export async function run(): Promise<void> {
   await assertNativeDeclarationReferences(model, 'Request {');
   await vscode.commands.executeCommand('closeReferenceSearch');
   await assertNativeDeclarationReferences(model, 'Envelope {');
+  await assertEditing(folder);
   const commands = await vscode.commands.getCommands(true);
   assert.ok(!commands.includes('proto3.findTypeReferences'));
   if (process.env.PROTO3_PACKAGED_TEST === '1') {

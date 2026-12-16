@@ -57,10 +57,13 @@ message Reply {
     assert.strictEqual(data.fields[1].label, 'optional');
     assert.strictEqual(data.fields[4].type, 'map<string, string>');
     assert.strictEqual(reply.fields[0].label, 'repeated');
-    assert.deepStrictEqual(reply.nestedTypes[1].values, [
-      { name: 'UNKNOWN', number: 0, comment: 'No selection' },
-      { name: 'SELECTED', number: 1, comment: undefined },
-    ]);
+    assert.deepStrictEqual(
+      reply.nestedTypes[1].values.map(({ name, number, comment }) => ({ name, number, comment })),
+      [
+        { name: 'UNKNOWN', number: 0, comment: 'No selection' },
+        { name: 'SELECTED', number: 1, comment: undefined },
+      ]
+    );
     assert.strictEqual(index.types.length, 4);
     for (const type of index.types) {
       assert.strictEqual(index.text.slice(type.range.start, type.range.end), type.name);
@@ -76,11 +79,16 @@ import weak "optional.proto";
 /* import public "block.proto"; */
 option java_package = "import weak fake.proto";
 message Value {}`);
-    assert.deepStrictEqual(index.imports, [
-      { path: 'normal.proto', kind: 'normal' },
-      { path: 'shared/types.proto', kind: 'public' },
-      { path: 'optional.proto', kind: 'weak' },
-    ]);
+    for (const item of index.imports)
+      assert.strictEqual(index.text.slice(item.range!.start + 1, item.range!.end - 1), item.path);
+    assert.deepStrictEqual(
+      index.imports.map(({ path, kind }) => ({ path, kind })),
+      [
+        { path: 'normal.proto', kind: 'normal' },
+        { path: 'shared/types.proto', kind: 'public' },
+        { path: 'optional.proto', kind: 'weak' },
+      ]
+    );
   });
 
   test('records field, map value and oneof references without primitive uses', () => {

@@ -1,4 +1,5 @@
-import { Enum, MapField, Namespace, Service, Type, parse, tokenize, types } from 'protobufjs';
+import { Enum, MapField, Namespace, Service, Type, parse, types } from 'protobufjs';
+import { emptyFieldOptions, sourceTokens, SourceToken } from './proto3SourceTokens';
 
 export interface ProtoSourceRange {
   /** UTF-16 source offsets; end is exclusive. */
@@ -20,6 +21,7 @@ export interface ProtoFieldInfo {
 }
 
 export interface ProtoEnumValueInfo {
+  range?: ProtoSourceRange;
   name: string;
   number: number;
   comment?: string;
@@ -37,6 +39,7 @@ export interface ProtoTypeDeclaration extends ProtoTypeIdentity {
 
 export interface ProtoTypeUsage {
   typeName: string;
+  segments?: ProtoSourceRange[];
   scope: string;
   range: ProtoSourceRange;
   kind: 'field' | 'request' | 'response';
@@ -44,11 +47,13 @@ export interface ProtoTypeUsage {
 }
 
 export interface ProtoImport {
+  range?: ProtoSourceRange;
   path: string;
   kind: 'normal' | 'public' | 'weak';
 }
 
 export interface ProtoDocumentIndex {
+  serviceCount?: number;
   uri: string;
   text: string;
   packageName: string;
@@ -57,12 +62,8 @@ export interface ProtoDocumentIndex {
   usages: ProtoTypeUsage[];
 }
 
-interface SourceToken extends ProtoSourceRange {
-  value: string;
-  kind: 'identifier' | 'string' | 'symbol';
-}
-
 interface SourceType {
+  segments: ProtoSourceRange[];
   name: string;
   range: ProtoSourceRange;
   next: number;
@@ -88,27 +89,6 @@ function isScalar(name: string): boolean {
   return Object.prototype.hasOwnProperty.call(types.basic, name);
 }
 
-function sourceTokens(text: string): SourceToken[] {
-  const tokens: SourceToken[] = [];
-  const pattern =
-    /\/\/[^\r\n]*|\/\*[\s\S]*?\*\/|"(?:\\[\s\S]|[^"\\])*"|'(?:\\[\s\S]|[^'\\])*'|[A-Za-z_][A-Za-z_0-9]*|\d+|[^\s]/g;
-  let match: RegExpExecArray | null;
-  while ((match = pattern.exec(text))) {
-    const raw = match[0];
-    if (raw.startsWith('//') || raw.startsWith('/*')) {
-      continue;
-    }
-    const quoted = raw[0] === '"' || raw[0] === "'";
-    tokens.push({
-      value: quoted ? tokenize.unescape(raw.slice(1, -1)) : raw,
-      kind: quoted ? 'string' : /^[A-Za-z_]/.test(raw) ? 'identifier' : 'symbol',
-      start: match.index,
-      end: match.index + raw.length,
-    });
-  }
-  return tokens;
-}
-
 class SourceIndexBuilder {
   private cursor = 0;
   private readonly tokens: SourceToken[];
@@ -118,11 +98,13 @@ class SourceIndexBuilder {
 
   constructor(
     private readonly index: ProtoDocumentIndex,
-    root: Namespace
+    root: Namespace,
+    tokens: SourceToken[]
   ) {
-    this.tokens = sourceTokens(index.text);
+    this.tokens = tokens;
     documentTokens.set(index, this.tokens);
     this.collectReflection(root);
+    index.serviceCount = this.reflectedServices.size;
   }
 
   build(): void {
@@ -199,6 +181,12 @@ class SourceIndexBuilder {
       } else {
         if ((mode === 'message' || mode === 'oneof') && parent) {
           this.readField(scope, parent);
+        } else if (mode === 'enum' && parent && this.tokens[this.cursor + 1]?.value === '=') {
+          const value = parent.values.find(v => v.name === keyword);
+          if (value) {
+            const { start, end } = this.tokens[this.cursor];
+            value.range = { start, end };
+          }
         }
         this.skipStatement();
       }
@@ -214,7 +202,11 @@ class SourceIndexBuilder {
     }
     const path = this.tokens[at];
     if (path?.kind === 'string') {
-      this.index.imports.push({ path: path.value, kind });
+      this.index.imports.push({
+        path: path.value,
+        kind,
+        range: { start: path.start, end: path.end },
+      });
     }
     this.skipStatement();
   }
@@ -269,6 +261,7 @@ class SourceIndexBuilder {
     if (!first) {
       return undefined;
     }
+    const segments: ProtoSourceRange[] = [];
     let name = '';
     if (first.value === '.') {
       name = '.';
@@ -277,12 +270,19 @@ class SourceIndexBuilder {
     if (this.tokens[at]?.kind !== 'identifier') {
       return undefined;
     }
+    segments.push(this.tokens[at]);
     name += this.tokens[at++].value;
     while (this.tokens[at]?.value === '.' && this.tokens[at + 1]?.kind === 'identifier') {
+      segments.push(this.tokens[at + 1]);
       name += `.${this.tokens[at + 1].value}`;
       at += 2;
     }
-    return { name, range: { start: first.start, end: this.tokens[at - 1].end }, next: at };
+    return {
+      name,
+      segments,
+      range: { start: first.start, end: this.tokens[at - 1].end },
+      next: at,
+    };
   }
 
   private readField(scope: string, declaration: ProtoTypeDeclaration): void {
@@ -376,7 +376,14 @@ class SourceIndexBuilder {
     owner: string
   ): void {
     if (!isScalar(source.name)) {
-      this.index.usages.push({ typeName: source.name, scope, range: source.range, kind, owner });
+      this.index.usages.push({
+        typeName: source.name,
+        segments: source.segments,
+        scope,
+        range: source.range,
+        kind,
+        owner,
+      });
     }
   }
 
@@ -410,6 +417,8 @@ class SourceIndexBuilder {
 
 export function parseProtoDocument(uri: string, text: string): ProtoDocumentIndex | undefined {
   try {
+    const tokens = sourceTokens(text);
+    if (emptyFieldOptions(tokens)) return undefined;
     const parsed = parse(text, { keepCase: true, alternateCommentMode: true });
     const index: ProtoDocumentIndex = {
       uri,
@@ -420,7 +429,7 @@ export function parseProtoDocument(uri: string, text: string): ProtoDocumentInde
       usages: [],
     };
     // protobufjs owns the grammar; this pass only attaches original source locations.
-    const builder = new SourceIndexBuilder(index, parsed.root);
+    const builder = new SourceIndexBuilder(index, parsed.root, tokens);
     builder.build();
     documentSymbols.set(index, builder.symbols);
     return index;
@@ -514,4 +523,18 @@ export function findTypeAtOffset(
   }
   const usage = index.usages.find(candidate => contains(candidate.range));
   return usage ? resolveTypeUsage(index, usage, visible) : undefined;
+}
+
+export function hasSymbol(index: ProtoDocumentIndex, name: string): boolean {
+  return documentSymbols.get(index)?.has(name) === true;
+}
+
+// Match segments from the right so omitted package and enclosing names keep their scope.
+export function boundSegments(usage: ProtoTypeUsage, resolved: ProtoTypeDeclaration) {
+  const parts = resolved.fullName.split('.');
+  const segments = usage.segments ?? [];
+  return segments.map((range, i) => ({
+    range,
+    fullName: parts.slice(0, parts.length - segments.length + i + 1).join('.'),
+  }));
 }

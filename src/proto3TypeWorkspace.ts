@@ -1,5 +1,6 @@
 import type * as vscode from 'vscode';
-import * as path from 'path';
+import { importCandidates } from './proto3Configuration';
+export { protoIncludePaths } from './proto3PathResolver';
 import {
   findTypeAtOffset,
   parseProtoDocument,
@@ -16,6 +17,7 @@ export interface ProtoDocumentSnapshot {
 }
 
 export interface ProtoTypeWorkspaceHost {
+  inWorkspace?(uri: string): boolean;
   openDocuments(): readonly ProtoDocumentSnapshot[];
   findProtoFiles(token: vscode.CancellationToken): Promise<readonly string[]>;
   readFile(uri: string): Promise<string | undefined>;
@@ -129,6 +131,58 @@ export class Proto3TypeWorkspace {
       .map(({ index, range }) => this.host.location(index.uri, index.text, range));
   }
 
+  public async getFileIndex(uri: string, token: vscode.CancellationToken) {
+    return this.load(uri, this.session(), token);
+  }
+
+  public async visibleFor(index: ProtoDocumentIndex, token: vscode.CancellationToken) {
+    const session = this.session();
+    session.documents.set(index.uri, index);
+    return this.visibleDocuments(index, session, token);
+  }
+
+  // Unlike reference search, a rename must fail if a potential caller could not be checked.
+  public async renameWorkspace(target: ProtoTypeIdentity, token: vscode.CancellationToken) {
+    const session = this.session();
+    const files = new Set(await this.host.findProtoFiles(token));
+    for (const uri of session.openDocuments.keys())
+      if (this.host.inWorkspace?.(uri)) files.add(uri);
+    if (!files.has(target.uri))
+      throw new Error('Only types declared inside the workspace can be renamed.');
+    const callers = new Map<ProtoDocumentIndex, ProtoDocumentIndex[]>();
+    const name = target.fullName.split('.').pop()!;
+    for (const uri of files) {
+      if (this.cancelled(token)) throw new Error('Rename cancelled.');
+      const index = await this.load(uri, session, token);
+      if (!index) {
+        const text = session.sourceTexts.get(uri);
+        if (
+          text === undefined ||
+          new RegExp('\\b' + name + '\\b').test(text) ||
+          /\bimport\s+public\b/.test(text)
+        )
+          throw new Error('Cannot check all references. Fix or reopen ' + uri);
+        continue;
+      }
+      const visible = await this.visibleDocuments(index, session, token);
+      if (visible.some(doc => doc.uri === target.uri)) callers.set(index, visible);
+    }
+    const checkCurrent = async () => {
+      for (const [uri, text] of session.sourceTexts) {
+        if (this.cancelled(token)) throw new Error('Rename cancelled.');
+        if (
+          !session.openDocuments.has(uri) &&
+          text !== undefined &&
+          (await this.host.readFile(uri)) !== text
+        )
+          throw new Error('A Proto file changed during rename. Try again.');
+      }
+      if (this.cancelled(token) || !this.isSessionCurrent(session))
+        throw new Error('Documents changed during rename. Try again.');
+    };
+    return { callers, checkCurrent, location: this.host.location.bind(this.host) };
+  }
+
   public dispose(): void {
     this.disposed = true;
     this.cache.clear();
@@ -226,33 +280,9 @@ export class Proto3TypeWorkspace {
   }
 }
 
-export function protoIncludePaths(options: readonly string[], baseDirectory: string): string[] {
-  const paths: string[] = [];
-  for (let i = 0; i < options.length; i++) {
-    const option = options[i];
-    let directory: string | undefined;
-    if (option === '-I' || option === '--proto_path') {
-      if (options[i + 1] && !options[i + 1].startsWith('-')) directory = options[++i];
-    } else if (option.startsWith('--proto_path=')) {
-      directory = option.slice('--proto_path='.length);
-    } else if (option.startsWith('-I')) {
-      directory = option.slice(2);
-    }
-    if (!directory) continue;
-    if (
-      directory.length >= 2 &&
-      ((directory.startsWith('"') && directory.endsWith('"')) ||
-        (directory.startsWith("'") && directory.endsWith("'")))
-    ) {
-      directory = directory.slice(1, -1);
-    }
-    if (directory) paths.push(path.resolve(baseDirectory, directory));
-  }
-  return [...new Set(paths)];
-}
-
 export function createVSCodeHost(api: typeof vscode = require('vscode')): ProtoTypeWorkspaceHost {
   return {
+    inWorkspace: uri => !!api.workspace.getWorkspaceFolder(api.Uri.parse(uri)),
     openDocuments: () =>
       api.workspace.textDocuments
         .filter(
@@ -265,58 +295,8 @@ export function createVSCodeHost(api: typeof vscode = require('vscode')): ProtoT
       ),
     readFile: async uri =>
       Buffer.from(await api.workspace.fs.readFile(api.Uri.parse(uri))).toString('utf8'),
-    importCandidates: (fromUri, importPath, sourceUri) => {
-      const from = api.Uri.parse(fromUri);
-      const source = api.Uri.parse(sourceUri);
-      const folder =
-        api.workspace.getWorkspaceFolder(source) ||
-        (source.scheme === 'untitled' ? api.workspace.workspaceFolders?.[0] : undefined);
-      const base = folder?.uri.fsPath || path.dirname(source.fsPath);
-      const scoped = api.workspace.getConfiguration('protoc', folder?.uri);
-      const global = api.workspace.getConfiguration('protoc');
-      const resolve = (value: string): string =>
-        value.replace(/\$\{([^}]+)\}/g, (match, variable: string) => {
-          if (variable === 'workspaceFolder' || variable === 'workspaceRoot') return base;
-          if (variable.startsWith('workspaceFolder:')) {
-            return (
-              api.workspace.workspaceFolders?.find(item => item.name === variable.slice(16))?.uri
-                .fsPath || match
-            );
-          }
-          if (variable.startsWith('env:') || variable.startsWith('env.')) {
-            return process.env[variable.slice(4)] || '';
-          }
-          if (variable.startsWith('config.') || variable.startsWith('config:')) {
-            const setting = api.workspace
-              .getConfiguration(undefined, folder?.uri)
-              .get<unknown>(variable.slice(7));
-            return typeof setting === 'string' ? setting : match;
-          }
-          return match;
-        });
-      // Read the original arrays: the legacy merger drops standalone -I tokens.
-      const includes = [
-        ...protoIncludePaths(scoped.get<string[]>('options', []).map(resolve), base),
-        ...protoIncludePaths(global.get<string[]>('options', []).map(resolve), base),
-      ];
-      // Untitled documents have no filesystem provider; imports belong to the source workspace.
-      const filesystemUri = from.scheme === 'untitled' ? folder?.uri || api.Uri.file(base) : from;
-      const roots = [
-        ...new Set([
-          base,
-          ...includes,
-          ...(from.scheme === 'untitled' ? [] : [path.dirname(from.fsPath)]),
-        ]),
-      ];
-      return roots.map(root => {
-        const filePath = path.resolve(root, importPath);
-        return filesystemUri.scheme === 'file'
-          ? api.Uri.file(filePath).toString()
-          : filesystemUri
-              .with({ path: filePath.replace(/\\/g, '/'), query: '', fragment: '' })
-              .toString();
-      });
-    },
+    importCandidates: (_fromUri, importPath, sourceUri) =>
+      importCandidates(api.Uri.parse(sourceUri), importPath, api).map(uri => uri.toString()),
     location: (uri, text, range) => {
       const position = (offset: number): vscode.Position => {
         const before = text.slice(0, offset);

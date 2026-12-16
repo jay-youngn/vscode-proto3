@@ -1,103 +1,56 @@
 import * as assert from 'assert';
+import { parseProtoDocument, findTypeAtOffset } from '../src/proto3TypeIndex';
 
-// Test the regex patterns from proto3Definition.ts
-// These patterns are used for "Go to Definition" functionality
-
-suite('Proto3Definition', () => {
-  suite('messageRegExp with optional keyword (Issue #180)', () => {
-    // Pattern from proto3Definition.ts
-    const messageOrEnumPattern = `\\s*(\\w+\\.)*\\w+\\s*`;
-    const messageFieldPattern = `\\s+\\w+\\s*=\\s*\\d+;.*`;
-
-    // Updated pattern that supports 'optional' keyword
-    const messageRegExp = new RegExp(
-      `^\\s*(optional|repeated)?\\s*(${messageOrEnumPattern})${messageFieldPattern}$`,
-      'i'
+suite('Definition selection', () => {
+  for (const field of [
+    'optional Item value=1;',
+    'repeated Item list=1;',
+    'Item item=1;',
+    '.pkg.Item obj=1;',
+    'map<string,Item> items=1;',
+    'map<int32, .pkg.Item> ids=1;',
+    'oneof data {Item choice=1;}',
+  ]) {
+    test(field, () => {
+      const index = parseProtoDocument(
+        'local',
+        'syntax="proto3"; package pkg; message Item {} message Container {' + field + '}'
+      )!;
+      assert.strictEqual(
+        findTypeAtOffset(index, index.text.lastIndexOf('Item'), [index]),
+        index.types[0]
+      );
+      assert.strictEqual(findTypeAtOffset(index, index.text.lastIndexOf('=1'), [index]), undefined);
+    });
+  }
+  for (const stream of ['', 'stream '])
+    for (const end of [';', '{}']) {
+      test('rpc ' + stream + end, () => {
+        const index = parseProtoDocument(
+          'local',
+          'syntax="proto3"; message Item {} service S { rpc Call(' +
+            stream +
+            'Item) returns (\n' +
+            stream +
+            'Item)' +
+            end +
+            '}'
+        )!;
+        assert.strictEqual(index.usages.length, 2);
+        for (const usage of index.usages)
+          assert.strictEqual(findTypeAtOffset(index, usage.range.start, [index]), index.types[0]);
+      });
+    }
+  test('defers unfinished options while ignoring comments and strings', () => {
+    assert.strictEqual(
+      parseProtoDocument('local', 'syntax="proto3"; message M {int32 x=1 [/*...*/];}'),
+      undefined
     );
-
-    test('matches field with optional keyword', () => {
-      const line = '  optional MyMessage field = 1;';
-      assert.ok(messageRegExp.test(line), 'Should match optional MyMessage field');
-    });
-
-    test('matches field with repeated keyword', () => {
-      const line = '  repeated MyMessage field = 1;';
-      assert.ok(messageRegExp.test(line), 'Should match repeated MyMessage field');
-    });
-
-    test('matches field without modifier', () => {
-      const line = '  MyMessage field = 1;';
-      assert.ok(messageRegExp.test(line), 'Should match field without modifier');
-    });
-
-    test('matches field with package prefix', () => {
-      const line = '  optional my.package.MyMessage field = 1;';
-      assert.ok(messageRegExp.test(line), 'Should match optional with package prefix');
-    });
-
-    test('matches primitive types', () => {
-      const line = '  optional string name = 1;';
-      assert.ok(messageRegExp.test(line), 'Should match optional primitive');
-    });
-
-    test('does not match import statements', () => {
-      const line = 'import "foo.proto";';
-      assert.ok(!messageRegExp.test(line), 'Should not match import');
-    });
-
-    test('does not match message definitions', () => {
-      const line = 'message MyMessage {';
-      assert.ok(!messageRegExp.test(line), 'Should not match message definition');
-    });
-  });
-
-  suite('messageInMap pattern', () => {
-    const messageOrEnumPattern = `\\s*(\\w+\\.)*\\w+\\s*`;
-    const messageFieldPattern = `\\s+\\w+\\s*=\\s*\\d+;.*`;
-
-    const messageInMap = new RegExp(
-      `^\\s*map\\s*<${messageOrEnumPattern},${messageOrEnumPattern}>${messageFieldPattern}$`,
-      'i'
+    assert.ok(
+      parseProtoDocument(
+        'local',
+        'syntax="proto3"; option java_package="1 []"; message M {int32 x=1;}'
+      )
     );
-
-    test('matches map field', () => {
-      const line = '  map<string, MyMessage> items = 1;';
-      assert.ok(messageInMap.test(line), 'Should match map field');
-    });
-
-    test('matches map with package prefix in value', () => {
-      const line = '  map<string, my.package.Value> data = 2;';
-      assert.ok(messageInMap.test(line), 'Should match map with package prefix');
-    });
-  });
-
-  suite('messageInRpcRegExp pattern', () => {
-    const messageOrEnumPattern = `\\s*(\\w+\\.)*\\w+\\s*`;
-    const rpcReqOrRspPattern = `\\s*\\(\\s*(stream\\s+)?${messageOrEnumPattern}\\s*\\)\\s*`;
-
-    const messageInRpcRegExp = new RegExp(
-      `^\\s*rpc\\s*\\w+${rpcReqOrRspPattern}returns${rpcReqOrRspPattern}[;{].*$`,
-      'i'
-    );
-
-    test('matches simple rpc', () => {
-      const line = '  rpc GetItem(Request) returns (Response);';
-      assert.ok(messageInRpcRegExp.test(line), 'Should match simple rpc');
-    });
-
-    test('matches streaming rpc', () => {
-      const line = '  rpc StreamItems(stream Request) returns (stream Response);';
-      assert.ok(messageInRpcRegExp.test(line), 'Should match streaming rpc');
-    });
-
-    test('matches rpc with package prefix', () => {
-      const line = '  rpc GetItem(my.package.Request) returns (my.package.Response);';
-      assert.ok(messageInRpcRegExp.test(line), 'Should match rpc with package prefix');
-    });
-
-    test('matches rpc with body', () => {
-      const line = '  rpc GetItem(Request) returns (Response) {';
-      assert.ok(messageInRpcRegExp.test(line), 'Should match rpc with body');
-    });
   });
 });

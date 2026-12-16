@@ -1,5 +1,14 @@
 # Release Notes
 
+## Unreleased
+
+- Preserve reserved ranges and enum aliases during renumbering. Save-time renumbering defaults to off.
+- Rename message and enum types by identity, including references in unopened workspace files.
+- Share include paths across navigation and compilation. Fix background saves and diagnostic severity.
+- Support a VS Code build task for manual project builds and independent save validation.
+- Complete visible and workspace types, nested names and import paths, with optional automatic imports.
+- Respect the configured formatter executable and select exact symbol names in Outline.
+
 ## 1.0.6
 
 - Reduce download size and startup overhead by bundling the extension and its dependencies into a single JavaScript file.

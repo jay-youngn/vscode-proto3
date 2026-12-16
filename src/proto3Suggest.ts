@@ -1,8 +1,19 @@
 'use strict';
 
-import { tokenize } from 'protobufjs';
 import vscode = require('vscode');
-import { SyntacticGuessScope } from './proto3SyntacticScopeGuesser';
+import {
+  completionContext,
+  completionIndex,
+  ProtoCompletionContext,
+} from './proto3SyntacticScopeGuesser';
+import {
+  AutoImportPlan,
+  importInsertion,
+  Proto3AutoImport,
+  shortestTypeName,
+} from './proto3AutoImport';
+import { ProtoDocumentIndex, ProtoTypeUsage } from './proto3TypeIndex';
+import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
 
 const kwSyntax = createCompletionKeyword('syntax');
 const kwPackage = createCompletionKeyword('package');
@@ -356,130 +367,284 @@ function createCompletionOption(option: string, doc: string): vscode.CompletionI
   return item;
 }
 
-// not very efficiently.
-function findMessageEnum(
-  document: vscode.TextDocument
-): Record<'message' | 'enum', vscode.CompletionItem[]> {
-  const msgCompletionItems: vscode.CompletionItem[] = [];
-  const enumCompletionItems: vscode.CompletionItem[] = [];
+const mapKeys = new Set([
+  'bool',
+  'string',
+  'int32',
+  'int64',
+  'uint32',
+  'uint64',
+  'sint32',
+  'sint64',
+  'fixed32',
+  'fixed64',
+  'sfixed32',
+  'sfixed64',
+]);
 
-  const tokenizer = tokenize(document.getText(), false);
-  for (let tok = tokenizer.next(); tok !== null; tok = tokenizer.next()) {
-    if (tok === 'message' || tok === 'enum') {
-      // find identifiers after `message` keyword
-      const identifier = tokenizer.peek();
-      if (identifier !== null && /^[a-zA-Z_]+\w*$/.test(identifier)) {
-        if (tok === 'message') {
-          const item = new vscode.CompletionItem(identifier, vscode.CompletionItemKind.Struct);
-          item.detail = 'message ' + identifier;
-          // should extract message declaration and comments here
-          msgCompletionItems.push(item);
-        } else {
-          const item = new vscode.CompletionItem(identifier, vscode.CompletionItemKind.Enum);
-          item.detail = 'enum ' + identifier;
-          enumCompletionItems.push(item);
-        }
-      }
-    }
+interface SuggestionMode {
+  keywords: vscode.CompletionItem[];
+  types?: ProtoTypeUsage['kind'];
+}
+
+function suggestionMode(context: ProtoCompletionContext): SuggestionMode {
+  const statement =
+    context.statement.replace(/\s*\.\s*/g, '.') + (!context.prefix && context.statement ? ' ' : '');
+  const emptyOrPrefix = !statement || (context.prefix !== '' && statement === context.prefix);
+  if (context.scope === 'root') {
+    if (/^option(?:\s+\w*)?$/.test(statement)) return { keywords: fileOptions };
+    if (/^import(?:\s+\w*)?$/.test(statement))
+      return { keywords: ['public', 'weak'].map(word => createCompletionKeyword(word)) };
+    return {
+      keywords: emptyOrPrefix
+        ? [
+            kwSyntax,
+            kwPackage,
+            kwOption,
+            kwImport,
+            kwMessage,
+            kwEnum,
+            createCompletionKeyword('service'),
+            createCompletionKeyword('extend'),
+          ]
+        : [],
+    };
   }
-
+  if (/^option(?:\s+\w*)?$/.test(statement)) {
+    const options =
+      context.scope === 'message'
+        ? msgOptions
+        : context.scope === 'enum'
+          ? enumOptions
+          : context.scope === 'oneof'
+            ? []
+            : serviceOptions;
+    return { keywords: options };
+  }
+  if (statement.includes('[')) {
+    const tail = statement
+      .slice(Math.max(statement.lastIndexOf('['), statement.lastIndexOf(',')) + 1)
+      .trim();
+    if (!/^\w*$/.test(tail)) return { keywords: [] };
+    if (context.scope === 'enum') return { keywords: _enumValueOptions };
+    return {
+      keywords:
+        context.scope === 'message' || context.scope === 'oneof'
+          ? [...fieldOptions, ...(context.syntax === 2 ? [fieldDefault] : [])]
+          : [],
+    };
+  }
+  if (context.scope === 'service') {
+    const rpc = /^rpc\s+\w+\s*\(\s*(?:stream\s+)?([.\w]*)$/.exec(statement);
+    const response = /^rpc\s+\w+\s*\([^)]*\)\s*returns\s*\(\s*(?:stream\s+)?([.\w]*)$/.exec(
+      statement
+    );
+    const match = rpc || response;
+    if (match && (!match[1] || context.prefix))
+      return {
+        keywords: /\bstream\b/.test(statement.slice(statement.lastIndexOf('(')))
+          ? []
+          : [createCompletionKeyword('stream')],
+        types: response ? 'response' : 'request',
+      };
+    if (/^rpc\s+\w+\s*\([^)]*\)\s*(?:ret\w*)?$/.test(statement))
+      return { keywords: [createCompletionKeyword('returns')] };
+    return { keywords: emptyOrPrefix ? [kwRpc, kwOption] : [] };
+  }
+  if (context.scope === 'rpcbody') return { keywords: emptyOrPrefix ? [kwOption] : [] };
+  if (context.scope === 'enum') return { keywords: emptyOrPrefix ? [kwOption, kwReserved] : [] };
+  if (context.scope !== 'message' && context.scope !== 'oneof') return { keywords: [] };
+  if (context.scope === 'message' && /^map\s*<\s*\w*$/.test(statement))
+    return { keywords: scalarTypes.filter(item => mapKeys.has(String(item.label))) };
+  if (context.scope === 'message' && /^map\s*<\s*\w+\s*,\s*[.\w]*$/.test(statement))
+    return { keywords: scalarTypes, types: 'field' };
+  const labelled = /^(optional|required|repeated)(?:\s+([.\w]*))?$/.exec(statement);
+  if (labelled) {
+    if (context.scope === 'oneof' || (context.syntax === 3 && labelled[1] === 'required'))
+      return { keywords: [] };
+    if (labelled[2] && !context.prefix) return { keywords: [] };
+    return { keywords: scalarTypes, types: 'field' };
+  }
+  if (!emptyOrPrefix || !/^[.\w]*$/.test(statement)) return { keywords: [] };
+  if (context.scope === 'oneof') return { keywords: [...scalarTypes, kwOption], types: 'field' };
+  const keywords = [
+    kwOption,
+    kwMessage,
+    kwEnum,
+    kwReserved,
+    createCompletionKeyword('oneof'),
+    createCompletionKeyword('map'),
+    ...fieldRules.filter(item => context.syntax === 2 || item.label !== 'required'),
+  ];
   return {
-    message: msgCompletionItems,
-    enum: enumCompletionItems,
+    keywords: [...keywords, ...(context.syntax === 3 ? scalarTypes : [])],
+    types: context.syntax === 3 ? 'field' : undefined,
   };
 }
 
-export class Proto3CompletionItemProvider implements vscode.CompletionItemProvider {
-  public provideCompletionItems(
+export class Proto3CompletionItemProvider
+  implements vscode.CompletionItemProvider, vscode.Disposable
+{
+  private readonly imports: Proto3AutoImport;
+  private disposed = false;
+  private active?: { uri: string; text: string; offset: number; index: ProtoDocumentIndex };
+
+  constructor(private readonly types: Proto3TypeWorkspace) {
+    this.imports = new Proto3AutoImport(types);
+  }
+
+  public dispose(): void {
+    this.disposed = true;
+    this.active = undefined;
+    this.imports.dispose();
+  }
+
+  public async provideCompletionItems(
     document: vscode.TextDocument,
     position: vscode.Position,
-    _token: vscode.CancellationToken
-  ): Thenable<vscode.CompletionItem[]> {
-    return new Promise<vscode.CompletionItem[]>(resolve => {
-      let syntax = 2;
-      const matches = document.getText().match(/syntax\s*=\s*"(proto2|proto3)"/);
-      if (matches && matches.length >= 2 && matches[1] === 'proto3') {
-        syntax = 3;
-      }
-
-      const textBeforeCursor = document
-        .lineAt(position.line)
-        .text.substring(0, position.character - 1);
-      const suggestions: vscode.CompletionItem[] = [];
-      const scope = SyntacticGuessScope(document, position);
-
-      if (scope === null) {
-        suggestions.push(kwSyntax);
-        suggestions.push(kwPackage);
-        suggestions.push(kwOption);
-        suggestions.push(kwImport);
-        suggestions.push(kwMessage);
-        suggestions.push(kwEnum);
-        if (textBeforeCursor.match(/^\s*option\s+\w*$/)) {
-          suggestions.push(...fileOptions);
+    token: vscode.CancellationToken
+  ): Promise<vscode.CompletionItem[]> {
+    if (this.disposed || token.isCancellationRequested) return [];
+    const text = document.getText();
+    const context = completionContext(text, document.offsetAt(position));
+    if (context.ignored) return [];
+    const range = new vscode.Range(
+      document.positionAt(context.start),
+      document.positionAt(context.end)
+    );
+    const uri = document.uri.toString();
+    const revision = this.imports.revision;
+    const current = () =>
+      !this.disposed &&
+      !token.isCancellationRequested &&
+      document.getText() === text &&
+      this.imports.revision === revision;
+    if (context.importPath !== undefined) {
+      const paths = await this.imports.importPaths(document.uri, context.importPath, token);
+      if (!current()) return [];
+      const index = completionIndex(uri, text, document.offsetAt(position));
+      return paths
+        .filter(
+          candidate =>
+            candidate.directory || !index.imports.some(imported => imported.path === candidate.path)
+        )
+        .map(candidate => {
+          const item = new vscode.CompletionItem(
+            candidate.path,
+            candidate.directory ? vscode.CompletionItemKind.Folder : vscode.CompletionItemKind.File
+          );
+          item.range = range;
+          item.insertText = candidate.path;
+          return item;
+        });
+    }
+    const mode = suggestionMode(context);
+    const result: vscode.CompletionItem[] = mode.keywords
+      .filter(item => !context.prefix || String(item.label).startsWith(context.prefix))
+      .map(keyword =>
+        Object.assign(new vscode.CompletionItem(keyword.label, keyword.kind), keyword, { range })
+      );
+    if (!mode.types || !current()) return result;
+    const offset = document.offsetAt(position);
+    if (this.active?.uri !== uri || this.active.text !== text || this.active.offset !== offset)
+      this.active = { uri, text, offset, index: completionIndex(uri, text, offset) };
+    const index = this.active.index;
+    const visible = await this.types.visibleFor(index, token);
+    if (!current()) return [];
+    const documents = [
+      ...new Map([index, ...visible].map(document => [document.uri, document])).values(),
+    ];
+    const seen = new Set<string>();
+    const ambiguous = new Set<string>();
+    const addTypes = (
+      candidate: ProtoDocumentIndex,
+      scope: readonly ProtoDocumentIndex[],
+      imported?: string
+    ) => {
+      for (const type of candidate.types) {
+        if (imported && ambiguous.has(type.fullName)) continue;
+        if (mode.types !== 'field' && type.kind !== 'message') continue;
+        if (!matchesPrefix(type.name, type.fullName, context.prefix)) continue;
+        const name = shortestTypeName(
+          index,
+          context.typeScope,
+          type,
+          scope,
+          mode.types,
+          context.prefix
+        );
+        if (!name) continue;
+        const key = type.uri + ':' + type.fullName;
+        if (seen.has(key)) continue;
+        const insertion = imported ? importInsertion(text, imported) : undefined;
+        if (imported && !insertion) continue;
+        seen.add(key);
+        const item = new vscode.CompletionItem(
+          name,
+          type.kind === 'message'
+            ? vscode.CompletionItemKind.Struct
+            : vscode.CompletionItemKind.Enum
+        );
+        item.insertText = name;
+        item.filterText = name;
+        item.range = range;
+        item.detail =
+          type.kind + ' ' + type.fullName + (imported ? ' — import "' + imported + '"' : '');
+        item.sortText = (imported ? '2' : type.uri === uri ? '0' : '1') + name;
+        if (type.comment) item.documentation = type.comment;
+        if (insertion) {
+          // VS Code forbids additional edits overlapping the replaced word.
+          if (insertion.offset >= context.start && insertion.offset <= context.end) continue;
+          item.additionalTextEdits = [
+            vscode.TextEdit.insert(document.positionAt(insertion.offset), insertion.text),
+          ];
         }
-        return resolve(suggestions);
+        result.push(item);
       }
-
-      switch (scope.name) {
-        case 'service':
-          if (textBeforeCursor.match(/^\s*option(\s*\(?|\s)\s*\w*$/)) {
-            suggestions.push(...serviceOptions);
-          } else {
-            suggestions.push(kwRpc);
-            suggestions.push(kwOption);
+    };
+    for (const candidate of documents) addTypes(candidate, documents);
+    if (
+      vscode.workspace
+        .getConfiguration('proto3', document.uri)
+        .get<boolean>('completion.autoImport', true)
+    ) {
+      const candidates = await this.imports.workspaceIndexes(token);
+      if (!current()) return [];
+      const plans: { candidate: ProtoDocumentIndex; plan: AutoImportPlan }[] = [];
+      const names = new Map<string, string>();
+      for (const candidate of candidates) {
+        if (!current()) return [];
+        if (
+          documents.some(visible => visible.uri === candidate.uri) ||
+          !candidate.types.some(
+            type =>
+              (mode.types === 'field' || type.kind === 'message') &&
+              matchesPrefix(type.name, type.fullName, context.prefix)
+          )
+        )
+          continue;
+        const plan = await this.imports.plan(index, candidate, documents, token);
+        if (plan) {
+          plans.push({ candidate, plan });
+          for (const type of candidate.types) {
+            const previous = names.get(type.fullName);
+            if (previous && previous !== type.uri) ambiguous.add(type.fullName);
+            names.set(type.fullName, type.uri);
           }
-          break;
-        case 'message':
-          if (textBeforeCursor.match(/(repeated|required|optional)\s*\w*$/)) {
-            const result = findMessageEnum(document);
-            suggestions.push(...scalarTypes, ...result.enum, ...result.message);
-            return resolve(suggestions);
-          } else if (textBeforeCursor.match(/^\s*option(\s*\(?|\s)\s*\w*$/)) {
-            suggestions.push(...msgOptions);
-            return resolve(suggestions);
-          } else if (textBeforeCursor.match(/.*\[.*/)) {
-            suggestions.push(...fieldOptions);
-            if (syntax == 2) {
-              suggestions.push(fieldDefault);
-            }
-            return resolve(suggestions);
-          }
-
-          suggestions.push(kwOption);
-          suggestions.push(kwMessage);
-          suggestions.push(kwEnum);
-          suggestions.push(kwReserved);
-          if (syntax == 2) {
-            suggestions.push(...fieldRules);
-          } else {
-            suggestions.push(fieldRules[0]);
-          }
-          const result = findMessageEnum(document);
-          suggestions.push(...scalarTypes, ...result.enum, ...result.message);
-          break;
-        case 'enum':
-          if (textBeforeCursor.match(/^\s*option(\s*\(?|\s)\s*\w*$/)) {
-            suggestions.push(...enumOptions);
-          } else {
-            suggestions.push(kwOption);
-          }
-          break;
-        case 'rpcbody':
-          if (textBeforeCursor.match(/^\s*option(\s*\(?|\s)\s*\w*$/)) {
-            suggestions.push(...serviceOptions);
-          } else {
-            suggestions.push(kwOption);
-          }
-          break;
-        case 'rpc':
-        case 'returns':
-          suggestions.push(...scalarTypes, ...findMessageEnum(document).message);
-          break;
-        default:
-          break;
+        }
       }
-      return resolve(suggestions);
-    });
+      for (const { candidate, plan } of plans) addTypes(candidate, plan.visible, plan.path);
+    }
+    return current() ? result : [];
   }
+}
+
+function matchesPrefix(name: string, fullName: string, prefix: string): boolean {
+  return (
+    !prefix ||
+    name.startsWith(prefix) ||
+    fullName.startsWith(prefix) ||
+    fullName.includes('.' + prefix) ||
+    ('.' + fullName).startsWith(prefix)
+  );
 }
