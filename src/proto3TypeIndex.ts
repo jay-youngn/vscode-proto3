@@ -1,4 +1,4 @@
-import { Enum, MapField, Namespace, Service, Type, parse, types } from 'protobufjs';
+import { Enum, Field, MapField, Namespace, Service, Type, parse, types } from 'protobufjs';
 import { emptyFieldOptions, sourceTokens, SourceToken } from './proto3SourceTokens';
 
 export interface ProtoSourceRange {
@@ -42,12 +42,13 @@ export interface ProtoTypeUsage {
   segments?: ProtoSourceRange[];
   scope: string;
   range: ProtoSourceRange;
-  kind: 'field' | 'request' | 'response';
+  kind: 'field' | 'request' | 'response' | 'extend';
   owner: string;
 }
 
 export interface ProtoImport {
   range?: ProtoSourceRange;
+  ranges?: ProtoSourceRange[];
   path: string;
   kind: 'normal' | 'public' | 'weak';
 }
@@ -94,6 +95,7 @@ class SourceIndexBuilder {
   private readonly tokens: SourceToken[];
   private readonly reflectedTypes = new Map<string, Type | Enum>();
   private readonly reflectedServices = new Map<string, Service>();
+  private readonly reflectedExtensions = new Map<string, Field>();
   readonly symbols = new Set<string>();
 
   constructor(
@@ -130,6 +132,8 @@ class SourceIndexBuilder {
         for (const method of reflected.methodsArray) {
           this.symbols.add(qualify(fullName, method.name));
         }
+      } else if (reflected instanceof Field && reflected.extend) {
+        this.reflectedExtensions.set(fullName, reflected);
       }
       if (reflected instanceof Namespace) {
         this.collectReflection(reflected);
@@ -139,7 +143,7 @@ class SourceIndexBuilder {
 
   private readMembers(
     scope: string,
-    mode: 'root' | 'message' | 'enum' | 'service' | 'oneof',
+    mode: 'root' | 'message' | 'enum' | 'service' | 'oneof' | 'extend',
     parent?: ProtoTypeDeclaration
   ): void {
     while (this.cursor < this.tokens.length) {
@@ -178,9 +182,13 @@ class SourceIndexBuilder {
         }
       } else if (mode === 'service' && keyword === 'rpc') {
         this.readRpc(scope);
+      } else if ((mode === 'root' || mode === 'message') && keyword === 'extend') {
+        this.readExtension(scope);
       } else {
         if ((mode === 'message' || mode === 'oneof') && parent) {
           this.readField(scope, parent);
+        } else if (mode === 'extend') {
+          this.readExtensionField(scope);
         } else if (mode === 'enum' && parent && this.tokens[this.cursor + 1]?.value === '=') {
           const value = parent.values.find(v => v.name === keyword);
           if (value) {
@@ -195,20 +203,50 @@ class SourceIndexBuilder {
 
   private readImport(): void {
     let at = this.cursor + 1;
-    const modifier = this.tokens[at]?.value;
-    const kind = modifier === 'public' || modifier === 'weak' ? modifier : 'normal';
+    const modifier = this.tokens[at];
+    const kind =
+      modifier?.kind === 'identifier' && (modifier.value === 'public' || modifier.value === 'weak')
+        ? modifier.value
+        : 'normal';
     if (kind !== 'normal') {
       at++;
     }
     const path = this.tokens[at];
     if (path?.kind === 'string') {
+      const parts = [path];
+      while (this.tokens[at + parts.length]?.kind === 'string') {
+        parts.push(this.tokens[at + parts.length]);
+      }
       this.index.imports.push({
-        path: path.value,
+        path: parts.map(part => part.value).join(''),
         kind,
         range: { start: path.start, end: path.end },
+        ranges: parts.map(part => ({ start: part.start, end: part.end })),
       });
     }
     this.skipStatement();
+  }
+
+  private readExtension(scope: string): void {
+    const target = this.readType(this.cursor + 1);
+    if (!target || this.tokens[target.next]?.value !== '{') {
+      this.skipStatement();
+      return;
+    }
+    this.addUsage(target, scope, 'extend', target.name);
+    this.cursor = target.next + 1;
+    this.readMembers(scope, 'extend');
+  }
+
+  private readExtensionField(scope: string): void {
+    let at = this.cursor;
+    if (['optional', 'required', 'repeated'].includes(this.tokens[at].value)) at++;
+    const fieldType = this.readType(at);
+    if (!fieldType) return;
+    const name = this.tokens[fieldType.next];
+    if (name?.kind !== 'identifier' || this.tokens[fieldType.next + 1]?.value !== '=') return;
+    const reflected = this.reflectedExtensions.get(qualify(scope, name.value));
+    this.addUsage(fieldType, scope, 'field', qualify(scope, reflected?.name ?? name.value));
   }
 
   private readDeclaration(
@@ -419,7 +457,32 @@ export function parseProtoDocument(uri: string, text: string): ProtoDocumentInde
   try {
     const tokens = sourceTokens(text);
     if (emptyFieldOptions(tokens)) return undefined;
-    const parsed = parse(text, { keepCase: true, alternateCommentMode: true });
+    const options = { keepCase: true, alternateCommentMode: true };
+    let parsed;
+    try {
+      parsed = parse(text, options);
+    } catch (originalError) {
+      const packageDeclaration = latePackageDeclaration(text, tokens);
+      if (!packageDeclaration) throw originalError;
+      // protobufjs rejects a valid package after declarations; normalize only reflection input.
+      const moved =
+        text.slice(0, packageDeclaration.start) +
+        text.slice(packageDeclaration.start, packageDeclaration.end).replace(/[^\r\n]/g, ' ') +
+        text.slice(packageDeclaration.end);
+      const syntax = tokens.findIndex(
+        token => token.kind === 'identifier' && token.value === 'syntax'
+      );
+      let insertion = 0;
+      if (syntax >= 0) {
+        const end = tokens.findIndex((token, index) => index > syntax && token.value === ';');
+        if (end >= 0) insertion = tokens[end].end;
+      }
+      const reflectionText =
+        moved.slice(0, insertion) +
+        `\npackage ${packageDeclaration.name};\n` +
+        moved.slice(insertion);
+      parsed = parse(reflectionText, options);
+    }
     const index: ProtoDocumentIndex = {
       uri,
       text,
@@ -435,6 +498,49 @@ export function parseProtoDocument(uri: string, text: string): ProtoDocumentInde
     return index;
   } catch {
     return undefined;
+  }
+
+  function latePackageDeclaration(
+    text: string,
+    tokens: SourceToken[]
+  ): { name: string; start: number; end: number } | undefined {
+    let depth = 0;
+    const packages: { name: string; start: number; end: number; afterDeclaration: boolean }[] = [];
+    let sawDeclaration = false;
+    for (let i = 0; i < tokens.length; i++) {
+      const token = tokens[i];
+      if (token.kind === 'symbol' && token.value === '{') {
+        depth++;
+        continue;
+      }
+      if (token.kind === 'symbol' && token.value === '}') {
+        depth--;
+        continue;
+      }
+      if (depth !== 0 || token.kind !== 'identifier') continue;
+      if (token.value === 'package') {
+        const start = token.start;
+        let name = '';
+        let at = i + 1;
+        let expectName = true;
+        while (at < tokens.length && tokens[at].value !== ';') {
+          const part = tokens[at];
+          if (expectName ? part.kind !== 'identifier' : part.value !== '.') return undefined;
+          name += part.value;
+          expectName = !expectName;
+          at++;
+        }
+        if (!name || expectName || tokens[at]?.value !== ';') return undefined;
+        packages.push({ name, start, end: tokens[at].end, afterDeclaration: sawDeclaration });
+        i = at;
+      } else if (
+        ['message', 'enum', 'service', 'extend', 'import', 'option'].includes(token.value)
+      ) {
+        sawDeclaration = true;
+      }
+    }
+    if (packages.length !== 1 || !packages[0].afterDeclaration) return undefined;
+    return packages[0];
   }
 }
 
@@ -455,9 +561,6 @@ function getResolutionSymbols(
   const documents = new Map(visible.map(document => [document.uri, document]));
   documents.set(index.uri, index);
   for (const document of documents.values()) {
-    for (const name of documentSymbols.get(document) || []) {
-      result.names.add(name);
-    }
     for (const declaration of document.types) {
       let prefix = declaration.fullName;
       while (prefix) {

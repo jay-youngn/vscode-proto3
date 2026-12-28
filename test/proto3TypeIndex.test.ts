@@ -220,14 +220,79 @@ message Container { message Choice {} Choice.Data value = 1; }`);
     assert.strictEqual(resolveTypeUsage(index, index.usages[0], [index]), undefined);
   });
 
-  test('fields and oneof names also shadow outer type names', () => {
+  test('fields and oneof names do not shadow outer type names', () => {
     const index = document(`syntax="proto3";
-message Value {}
-message FieldShadow { string Value = 1; Value value = 2; }
+message Value { message Nested {} }
+message FieldShadow { string Value = 1; Value value = 2; Value.Nested nested = 3; }
 message OneofShadow { oneof Value { string text = 1; } Value value = 2; }`);
     for (const reference of index.usages) {
-      assert.strictEqual(resolveTypeUsage(index, reference, [index]), undefined);
+      const expected = reference.typeName === 'Value.Nested' ? 'Value.Nested' : 'Value';
+      assert.strictEqual(resolveTypeUsage(index, reference, [index])?.fullName, expected);
     }
+  });
+
+  test('indexes extend targets and extension field types in their lexical scope', () => {
+    const index = document(`syntax="proto2"; package example;
+message Target { extensions 100 to max; }
+message Payload {}
+extend Target { optional string label = 100; optional Payload extension = 101; }
+message Scope {
+  extend Target { optional string label = 102; optional Payload nestedExtension = 103; }
+}`);
+    assert.deepStrictEqual(
+      index.usages.map(reference => [reference.typeName, reference.kind, reference.scope]),
+      [
+        ['Target', 'extend', 'example'],
+        ['Payload', 'field', 'example'],
+        ['Target', 'extend', 'example.Scope'],
+        ['Payload', 'field', 'example.Scope'],
+      ]
+    );
+    assert.deepStrictEqual(
+      index.usages.map(reference => resolveTypeUsage(index, reference, [index])?.fullName),
+      ['example.Target', 'example.Payload', 'example.Target', 'example.Payload']
+    );
+    for (const reference of index.usages)
+      assert.strictEqual(
+        index.text.slice(reference.range.start, reference.range.end),
+        reference.typeName
+      );
+  });
+
+  test('retains indexes for one valid package declaration after top-level types', () => {
+    const text =
+      'syntax="proto3";\r\nmessage Value {}\r\npackage demo;\r\n// Box details\r\nmessage Box { Value value=1; }';
+    const index = document(text);
+    assert.strictEqual(index.packageName, 'demo');
+    assert.strictEqual(index.types[1].comment, 'Box details');
+    assert.deepStrictEqual(
+      index.types.map(type => type.fullName),
+      ['demo.Value', 'demo.Box']
+    );
+    assert.strictEqual(resolveTypeUsage(index, index.usages[0], [index])?.fullName, 'demo.Value');
+    assert.strictEqual(
+      index.text.slice(index.types[0].range.start, index.types[0].range.end),
+      'Value'
+    );
+  });
+
+  test('does not normalize duplicate or malformed late package declarations', () => {
+    for (const text of [
+      'syntax="proto3"; message Value {} package demo; package other;',
+      'syntax="proto3"; message Value {} package demo..other;',
+    ])
+      assert.strictEqual(parseProtoDocument('file:///workspace/main.proto', text), undefined);
+  });
+
+  test('combines adjacent import strings while keeping each source segment', () => {
+    const index = document(
+      'syntax="proto3"; import public "review-" /* not part of the path */ "dep.proto";'
+    );
+    assert.deepStrictEqual(index.imports[0].path, 'review-dep.proto');
+    assert.deepStrictEqual(
+      index.imports[0].ranges?.map(range => index.text.slice(range.start, range.end)),
+      ['"review-"', '"dep.proto"']
+    );
   });
 
   test('supports package relative and absolute names across only visible files', () => {

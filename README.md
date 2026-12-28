@@ -14,6 +14,8 @@ Protobuf 3 support for Visual Studio Code
 This extension extends the original functionality with significant improvements:
 
 - **Import resolution** uses the configured include paths for definitions, hover, references and completion.
+- **Unsaved Proto documents** support type completion, definitions, references and hover before the first save.
+  Workspace rename and compiler commands remain limited to saved files.
 - **Rich Hover Support**:
   - **Definition Preview**: Hover over message or enum types to view their complete definition, including fields and numbers.
   - **Nested Structures**: Click nested message and enum names to jump to their definitions.

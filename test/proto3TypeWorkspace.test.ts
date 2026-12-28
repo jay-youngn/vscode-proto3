@@ -147,6 +147,17 @@ service Indirect { rpc Fetch(Wrapper) returns(Wrapper); }`
     );
   });
 
+  test('finds extend targets and extension field types across imported documents', async () => {
+    host.files.set(
+      '/workspace/extension.proto',
+      'syntax="proto2"; package api; import "types.proto"; extend Reply { optional api.Reply item=100; }'
+    );
+    assert.deepStrictEqual(texts(await workspace.findReferences(target(), false, token)), [
+      'Reply',
+      'api.Reply',
+    ]);
+  });
+
   test('uses the document identity and import visibility to avoid same-name types', async () => {
     host.files.set('/workspace/other.proto', 'syntax="proto3"; package other; message Reply {}');
     host.files.set(

@@ -63,9 +63,9 @@ function lexicalState(text: string): { kind: 'code' | 'comment' | 'string'; star
 function packageName(tokens: SourceToken[]): string {
   let depth = 0;
   for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].value === '{') depth++;
-    if (tokens[i].value === '}') depth--;
-    if (depth === 0 && tokens[i].value === 'package') {
+    if (tokens[i].kind === 'symbol' && tokens[i].value === '{') depth++;
+    if (tokens[i].kind === 'symbol' && tokens[i].value === '}') depth--;
+    if (depth === 0 && tokens[i].kind === 'identifier' && tokens[i].value === 'package') {
       const parts: string[] = [];
       for (let j = i + 1; j < tokens.length && tokens[j].value !== ';'; j++) {
         if (tokens[j].kind !== 'identifier' && tokens[j].value !== '.') break;
@@ -212,12 +212,18 @@ export function completionIndex(
       statement = [];
     } else if (token.value === ';' && token.kind === 'symbol') {
       if (!stack.length && statement[0]?.value === 'import') {
-        const imported = statement.find(t => t.kind === 'string');
-        const modifier = statement[1]?.value;
-        if (imported)
+        const imported = statement.filter(t => t.kind === 'string');
+        const modifier =
+          statement[1]?.kind === 'identifier' &&
+          (statement[1].value === 'public' || statement[1].value === 'weak')
+            ? statement[1].value
+            : undefined;
+        if (imported.length)
           index.imports.push({
-            path: imported.value,
-            kind: modifier === 'public' || modifier === 'weak' ? modifier : 'normal',
+            path: imported.map(part => part.value).join(''),
+            kind: modifier ?? 'normal',
+            range: { start: imported[0].start, end: imported[0].end },
+            ranges: imported.map(part => ({ start: part.start, end: part.end })),
           });
       }
       statement = [];

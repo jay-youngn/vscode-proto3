@@ -3,6 +3,7 @@ import * as fs from 'fs/promises';
 import * as os from 'os';
 import * as path from 'path';
 import * as vscode from 'vscode';
+import { execFileSync } from 'child_process';
 
 const definitionCommand = 'proto3.openTypeDefinition';
 const modelSource = `syntax = "proto3";
@@ -218,6 +219,143 @@ async function assertNativeUsageDefinition(
   }
 }
 
+async function assertUntitledSemanticProviders(): Promise<void> {
+  const source =
+    'syntax="proto3"; package integration; message Value {} message Caller { Value value=1; }';
+  const document = await vscode.workspace.openTextDocument({
+    language: 'proto3',
+    content: source,
+  });
+  const usage = source.lastIndexOf('Value');
+  const definitions = await vscode.commands.executeCommand<vscode.Location[]>(
+    'vscode.executeDefinitionProvider',
+    document.uri,
+    document.positionAt(usage + 2)
+  );
+  assert.ok(definitions?.length, 'Untitled type usage must resolve its definition');
+  assert.ok(definitions[0].range.start.isEqual(document.positionAt(source.indexOf('Value'))));
+  const references = await vscode.commands.executeCommand<vscode.Location[]>(
+    'vscode.executeReferenceProvider',
+    document.uri,
+    document.positionAt(usage + 2)
+  );
+  assert.ok(references?.some(location => location.uri.toString() === document.uri.toString()));
+  const hovers = await vscode.commands.executeCommand<vscode.Hover[]>(
+    'vscode.executeHoverProvider',
+    document.uri,
+    document.positionAt(usage + 2)
+  );
+  assert.ok(hovers?.length, 'Untitled type usage must provide hover');
+
+  const partialSource =
+    'syntax="proto3"; package integration; message Value {} message Caller { Val';
+  const partial = await vscode.workspace.openTextDocument({
+    language: 'proto3',
+    content: partialSource,
+  });
+  const completions = await vscode.commands.executeCommand<vscode.CompletionList>(
+    'vscode.executeCompletionItemProvider',
+    partial.uri,
+    partial.positionAt(partialSource.length)
+  );
+  assert.ok(completions?.items.some(item => item.label === 'Value'));
+
+  let rename: vscode.WorkspaceEdit | undefined;
+  try {
+    rename = await vscode.commands.executeCommand<vscode.WorkspaceEdit>(
+      'vscode.executeDocumentRenameProvider',
+      document.uri,
+      document.positionAt(source.indexOf('Value')),
+      'Renamed'
+    );
+  } catch {
+    // No rename provider should match an untitled document.
+  }
+  assert.ok(!rename || rename.entries().length === 0, 'F2 must remain limited to saved files');
+}
+
+async function assertExtensionRename(
+  folder: vscode.WorkspaceFolder,
+  protoc: string
+): Promise<void> {
+  const verify = async (
+    name: string,
+    source: string,
+    renames: Array<{ from: string; to: string }>,
+    before: { typeName: string; extendee: string },
+    after: { typeName: string; extendee: string },
+    typeCount = 1
+  ) => {
+    const uri = vscode.Uri.joinPath(folder.uri, name);
+    await fs.writeFile(uri.fsPath, source);
+    const document = await vscode.workspace.openTextDocument(uri);
+    const temporary = await fs.mkdtemp(path.join(os.tmpdir(), 'proto3-extension-'));
+    try {
+      const descriptor = path.join(temporary, 'descriptor.pb');
+      const checkBindings = async ({ typeName, extendee }: typeof before) => {
+        execFileSync(protoc, [
+          '-I',
+          folder.uri.fsPath,
+          `--descriptor_set_out=${descriptor}`,
+          uri.fsPath,
+        ]);
+        const raw = execFileSync(protoc, ['--decode_raw'], {
+          input: await fs.readFile(descriptor),
+          encoding: 'utf8',
+        });
+        assert.ok(raw.includes(`2: "${extendee}"`), raw);
+        assert.strictEqual(raw.split(`6: "${typeName}"`).length - 1, typeCount, raw);
+      };
+      await checkBindings(before);
+      for (const rename of renames) {
+        const edit = await vscode.commands.executeCommand<vscode.WorkspaceEdit>(
+          'vscode.executeDocumentRenameProvider',
+          document.uri,
+          positionOf(document, rename.from),
+          rename.to
+        );
+        assert.ok(edit?.get(document.uri).length, `Expected F2 to rename ${rename.from}`);
+        assert.ok(await vscode.workspace.applyEdit(edit));
+        assert.ok(await document.save());
+      }
+      await checkBindings(after);
+    } finally {
+      await fs.rm(temporary, { recursive: true, force: true });
+    }
+  };
+
+  await verify(
+    'proto2-extension.proto',
+    `syntax="proto2"; package integration;
+message Target { extensions 100 to max; }
+message Payload {}
+extend Target {
+  optional string label=100;
+  optional Payload item=101;
+  repeated .integration.Payload items=102;
+}`,
+    [
+      { from: 'Target {', to: 'Container' },
+      { from: 'Payload {', to: 'Data' },
+    ],
+    { typeName: '.integration.Payload', extendee: '.integration.Target' },
+    { typeName: '.integration.Data', extendee: '.integration.Container' },
+    2
+  );
+  await verify(
+    'proto3-option-extension.proto',
+    `syntax="proto3"; import "google/protobuf/descriptor.proto"; package integration;
+message Payload {}
+extend google.protobuf.FileOptions { Payload payload=50001; }`,
+    [{ from: 'Payload {', to: 'Data' }],
+    { typeName: '.integration.Payload', extendee: '.google.protobuf.FileOptions' },
+    { typeName: '.integration.Data', extendee: '.google.protobuf.FileOptions' }
+  );
+  console.log(
+    'PROTO3_EXTENSION_RENAME_SUCCESS: protoc descriptors preserved extendee and type_name'
+  );
+}
+
 async function assertEditing(folder: vscode.WorkspaceFolder) {
   const w = vscode.workspace;
   const config = async (options: Record<string, unknown>) =>
@@ -333,6 +471,7 @@ async function assertEditing(folder: vscode.WorkspaceFolder) {
   }
   const protoc = process.env.PROTO3_TEST_PROTOC;
   if (!protoc) return;
+  await assertExtensionRename(folder, protoc);
   const output = path.join(folder.uri.fsPath, 'out');
   await fs.mkdir(output);
   const background = await w.openTextDocument(
@@ -649,6 +788,7 @@ export async function run(): Promise<void> {
   await assertNativeDeclarationReferences(model, 'Request {');
   await vscode.commands.executeCommand('closeReferenceSearch');
   await assertNativeDeclarationReferences(model, 'Envelope {');
+  await assertUntitledSemanticProviders();
   await assertEditing(folder);
   const commands = await vscode.commands.getCommands(true);
   assert.ok(!commands.includes('proto3.findTypeReferences'));

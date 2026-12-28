@@ -7,17 +7,26 @@ import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
 export function importAt(text: string, offset: number, index?: ProtoDocumentIndex) {
   if (index)
     return index.imports.find(
-      item => item.range && offset >= item.range.start && offset < item.range.end
+      item =>
+        item.ranges?.some(range => offset >= range.start && offset < range.end) ||
+        (item.range && offset >= item.range.start && offset < item.range.end)
     )?.path;
   const tokens = sourceTokens(text);
   const i = tokens.findIndex(t => t.kind === 'string' && offset >= t.start && offset < t.end);
   if (i < 1) return;
-  const previous = tokens[i - 1].value;
-  if (
-    previous === 'import' ||
-    (['public', 'weak'].includes(previous) && tokens[i - 2]?.value === 'import')
-  )
-    return tokens[i].value;
+  let first = i;
+  while (first > 0 && tokens[first - 1].kind === 'string') first--;
+  const previous = tokens[first - 1];
+  const isModifier =
+    previous?.kind === 'identifier' && (previous.value === 'public' || previous.value === 'weak');
+  const keyword = isModifier ? tokens[first - 2] : previous;
+  if (keyword?.kind !== 'identifier' || keyword.value !== 'import') return;
+  let end = first;
+  while (tokens[end]?.kind === 'string') end++;
+  return tokens
+    .slice(first, end)
+    .map(part => part.value)
+    .join('');
 }
 
 export async function resolveImport(

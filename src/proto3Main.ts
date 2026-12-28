@@ -7,7 +7,7 @@ import vscode = require('vscode');
 import { Proto3CompletionItemProvider } from './proto3Suggest';
 import { Proto3LanguageDiagnosticProvider } from './proto3Diagnostic';
 import { compileAll, compileDocument } from './proto3Compiler';
-import { PROTO3_MODE } from './proto3Mode';
+import { PROTO3_MODE, PROTO3_SEMANTIC_MODE } from './proto3Mode';
 import { Proto3DefinitionProvider } from './proto3Definition';
 import { getProject } from './proto3Configuration';
 import { Proto3DocumentSymbolProvider } from './proto3SymbolProvider';
@@ -23,20 +23,30 @@ export function activate(ctx: vscode.ExtensionContext): void {
   const completion = new Proto3CompletionItemProvider(typeWorkspace);
   ctx.subscriptions.push(typeWorkspace, completion, registerTypeNavigation(typeWorkspace));
   ctx.subscriptions.push(
-    vscode.languages.registerCompletionItemProvider(PROTO3_MODE, completion, '.', '"', "'", '/')
+    vscode.languages.registerCompletionItemProvider(
+      PROTO3_SEMANTIC_MODE,
+      completion,
+      '.',
+      '"',
+      "'",
+      '/'
+    )
   );
   ctx.subscriptions.push(
     vscode.languages.registerDefinitionProvider(
-      PROTO3_MODE,
+      PROTO3_SEMANTIC_MODE,
       new Proto3DefinitionProvider(typeWorkspace)
     )
   );
   ctx.subscriptions.push(
-    vscode.languages.registerHoverProvider(PROTO3_MODE, new Proto3HoverProvider(typeWorkspace))
+    vscode.languages.registerHoverProvider(
+      PROTO3_SEMANTIC_MODE,
+      new Proto3HoverProvider(typeWorkspace)
+    )
   );
   ctx.subscriptions.push(
     vscode.languages.registerReferenceProvider(
-      PROTO3_MODE,
+      PROTO3_SEMANTIC_MODE,
       new Proto3ReferenceProvider(typeWorkspace)
     )
   );

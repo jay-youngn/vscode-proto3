@@ -75,4 +75,100 @@ suite('Semantic rename', () => {
     const { workspace } = fixture(false);
     await assert.rejects(workspace.renameWorkspace({ ...target, uri: 'external.proto' }, token));
   });
+
+  test('renames extend targets and field types while preserving unrelated unresolved targets', async () => {
+    const source = `syntax="proto2"; package api;
+message Target { extensions 100 to max; }
+message Payload {}`;
+    const extension =
+      'syntax="proto2"; package api; import "a.proto"; extend Missing { optional string label=100; optional Payload item=101; }';
+    const files = new Map([
+      ['a.proto', source],
+      ['b.proto', extension],
+    ]);
+    const host: ProtoTypeWorkspaceHost = {
+      openDocuments: () => [],
+      readFile: async uri => files.get(uri),
+      importCandidates: (_, name) => [name],
+      findProtoFiles: async () => [...files.keys()],
+      location: () => {
+        throw new Error('unexpected');
+      },
+    };
+    const workspace = new Proto3TypeWorkspace(host);
+    try {
+      const { callers } = await workspace.renameWorkspace(
+        { uri: 'a.proto', fullName: 'api.Payload' },
+        token
+      );
+      const edits = planRename(callers, { uri: 'a.proto', fullName: 'api.Payload' }, 'Data');
+      const rewritten = new Map<string, string>();
+      for (const [index, ranges] of edits) {
+        let text = index.text;
+        for (const range of ranges)
+          text = text.slice(0, range.start) + 'Data' + text.slice(range.end);
+        rewritten.set(index.uri, text);
+      }
+      assert.strictEqual(rewritten.get('a.proto'), source.replace('Payload', 'Data'));
+      assert.strictEqual(rewritten.get('b.proto'), extension.replace('Payload', 'Data'));
+      assert.ok(rewritten.get('b.proto')?.includes('extend Missing'));
+    } finally {
+      workspace.dispose();
+    }
+  });
+
+  test('renames proto2 extended declarations and refuses unresolved target-related extensions', async () => {
+    const source = `syntax="proto2"; package api;
+message Target { extensions 100 to max; }
+message Payload {}`;
+    const extension =
+      'syntax="proto2"; package api; import "a.proto"; extend Target { optional string label=100; optional Payload item=101; }';
+    const files = new Map([
+      ['a.proto', source],
+      ['b.proto', extension],
+    ]);
+    const host: ProtoTypeWorkspaceHost = {
+      openDocuments: () => [],
+      readFile: async uri => files.get(uri),
+      importCandidates: (_, name) => [name],
+      findProtoFiles: async () => [...files.keys()],
+      location: () => {
+        throw new Error('unexpected');
+      },
+    };
+    const workspace = new Proto3TypeWorkspace(host);
+    try {
+      const identity = { uri: 'a.proto', fullName: 'api.Target' };
+      const { callers } = await workspace.renameWorkspace(identity, token);
+      const edits = planRename(callers, identity, 'Container');
+      const callerIndex = [...callers.keys()].find(index => index.uri === 'b.proto');
+      assert.ok(callerIndex);
+      assert.deepStrictEqual(
+        edits.get(callerIndex)?.map(range => callerIndex.text.slice(range.start, range.end)),
+        ['Target']
+      );
+      files.set(
+        'b.proto',
+        'syntax="proto2"; package api; import "a.proto"; extend Missing { optional string label=100; optional other.Payload item=101; }'
+      );
+      const stale = await workspace.renameWorkspace(
+        { uri: 'a.proto', fullName: 'api.Payload' },
+        token
+      );
+      assert.throws(
+        () => planRename(stale.callers, { uri: 'a.proto', fullName: 'api.Payload' }, 'Data'),
+        /Unresolved reference/
+      );
+      files.set(
+        'b.proto',
+        'syntax="proto2"; package api; import "a.proto"; extend Target { optional group Entry=100 { optional Payload item=1; } }'
+      );
+      await assert.rejects(
+        workspace.renameWorkspace({ uri: 'a.proto', fullName: 'api.Payload' }, token),
+        /Cannot check all references.*b\.proto/
+      );
+    } finally {
+      workspace.dispose();
+    }
+  });
 });

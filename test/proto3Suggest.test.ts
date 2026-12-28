@@ -4,7 +4,7 @@ import * as fs from 'fs';
 import Module = require('module');
 import type * as vscode from 'vscode';
 import { completionContext, completionIndex } from '../src/proto3SyntacticScopeGuesser';
-import { parseProtoDocument } from '../src/proto3TypeIndex';
+import { parseProtoDocument, resolveTypeUsage } from '../src/proto3TypeIndex';
 import { Proto3TypeWorkspace, ProtoTypeWorkspaceHost } from '../src/proto3TypeWorkspace';
 import { getProject } from '../src/proto3Configuration';
 
@@ -378,6 +378,31 @@ suite('Proto3 completion', () => {
     assert.ok(labels(items).includes('external.Request'));
   });
 
+  test('counts only brace symbols and qualifies global completion to preserve its binding', async () => {
+    add('/workspace/types.proto', 'syntax="proto3"; message Value {}');
+    const source =
+      'syntax="proto3"; option java_package="{"; package api; import "types.proto"; message Value {} message Caller { Val| }';
+    const context = completionContext(source.replace('|', ''), source.indexOf('|'));
+    assert.strictEqual(context.typeScope, 'api.Caller');
+    const items = await complete(source);
+    const global = items.find(item => item.insertText === '.Value');
+    assert.ok(global);
+    const dependency = parseProtoDocument(
+      'file:///workspace/types.proto',
+      'syntax="proto3"; message Value {}'
+    );
+    const completed = parseProtoDocument(
+      'file:///workspace/main.proto',
+      source.replace('Val| }', '.Value payload=1; }').replace('|', '')
+    );
+    assert.ok(dependency && completed);
+    assert.strictEqual(completed.usages.length, 1);
+    assert.strictEqual(
+      resolveTypeUsage(completed, completed.usages[0], [completed, dependency])?.uri,
+      dependency.uri
+    );
+  });
+
   test('rejects duplicate full names and cycles through ordinary imports', async () => {
     add('/workspace/collision.proto', 'syntax="proto3"; package api; message Request {}');
     let items = await complete(
@@ -578,17 +603,20 @@ suite('Proto3 completion', () => {
   });
 
   test('constructs a minimal nested index without mistaking strings or comments for declarations', () => {
-    const index = completionIndex(
-      'file:///workspace/main.proto',
-      'syntax="proto3"; package api; import public "types.proto"; message Outer { message Inner {} // message Fake {}\n optional Inner'
-    );
+    const text =
+      'syntax="proto3"; package api; import public "types" ".proto"; import "weak" "types.proto"; invalid; message Outer { message Inner {} // message Fake {}\n optional Inner';
+    assert.strictEqual(parseProtoDocument('file:///workspace/main.proto', text), undefined);
+    const index = completionIndex('file:///workspace/main.proto', text);
     assert.deepStrictEqual(
       index.types.map(type => type.fullName),
       ['api.Outer', 'api.Outer.Inner']
     );
     assert.deepStrictEqual(
       index.imports.map(imported => [imported.path, imported.kind]),
-      [['types.proto', 'public']]
+      [
+        ['types.proto', 'public'],
+        ['weaktypes.proto', 'normal'],
+      ]
     );
   });
 });
