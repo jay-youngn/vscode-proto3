@@ -4,42 +4,128 @@
 [![Installs](https://img.shields.io/visual-studio-marketplace/i/jay-youngn.vscode-proto3-next)](https://marketplace.visualstudio.com/items?itemName=jay-youngn.vscode-proto3-next)
 [![License](https://img.shields.io/badge/license-MIT-green.svg)](https://github.com/jay-youngn/vscode-proto3/blob/master/LICENSE.txt)
 
-Protobuf 3 support for Visual Studio Code
+Edit Protocol Buffers in VS Code with automatic imports, inline type previews and workspace-wide navigation.
+Trace a message from an RPC to its definition, find where it's used and rename it across files.
 
-> Thanks to the original [zxh0/vscode-proto3](https://github.com/zxh0/vscode-proto3) extension.
-> This is an excellent and concise extension in VSCode, and it is well worth our continuous effort to make small optimizations.
+Built on [vscode-proto3](https://github.com/zxh0/vscode-proto3) with thanks to zxh0.
 
-## ✨ New Features
+[What's New](#-whats-new-in-next) · [Quick Start](#-quick-start) · [Configuration](#-configuration) ·
+[Release Notes](#-release-notes) · [Development](#development-and-packaging) ·
+[Original Features](#-original-features-inherited-from-vscode-proto3)
 
-This extension extends the original functionality with significant improvements:
+## ✨ What's New in Next
 
-- **Import resolution** uses the configured include paths for definitions, hover, references and completion.
-- **Unsaved Proto documents** support type completion, definitions, references and hover before the first save.
-  Workspace rename and compiler commands remain limited to saved files.
-- **Rich Hover Support**:
-  - **Definition Preview**: Hover over message or enum types to view their complete definition, including fields and numbers.
-  - **Nested Structures**: Click nested message and enum names to jump to their definitions.
-    Summaries show direct field counts, nested type counts, and enum value counts.
-  - **Formatted Documentation**: Comments are beautifully formatted, preserving multi-line structures.
-- **Find References**: Cmd+click (macOS) or Ctrl+click (Windows/Linux) a message declaration name
-  to find its direct field and RPC request/response references. F12 on the declaration uses the same native action.
-  Type names in fields and RPC signatures still navigate to their definitions.
-  Shift+F12 and **Find All References** remain available at either location.
-  With VS Code's default navigation settings, one reference opens directly and multiple references open in Peek.
+This overview covers the current source tree. Some features may not yet be in the Marketplace release.
 
-Declaration navigation follows `editor.gotoLocation.alternativeDefinitionCommand`
-(default: `editor.action.goToReferences`) and respects custom editor navigation settings.
+### Smart Completion and Auto Import
 
-Reference searches cover all workspace folders and open Proto documents, including unsaved changes.
-External `protoc.options` import paths resolve dependencies but are not searched for callers.
-References are direct: a nested field type does not inherit the RPC references of its enclosing request or response.
-Files with incomplete or invalid syntax are skipped until they can be parsed; other files remain searchable.
+Get suggestions for nested types, map keys, RPC request and response types, and import paths.
+Select a type from another workspace file to add its missing `import` automatically.
+To limit suggestions to types already in scope, set `"proto3.completion.autoImport": false` in VS Code settings.
+
+### Go to Definition and Find References
+
+Press `F12` on a type in a field or RPC signature to open its definition. Press it again on the message
+declaration to find fields and RPCs that use that message directly. By default, VS Code opens a single
+reference directly and shows multiple references in Peek.
+
+<details>
+<summary>Search scope and navigation settings</summary>
+
+Search covers all workspace folders and open Proto documents, including unsaved edits. External include paths
+resolve dependencies but aren't searched for callers. Files with syntax errors are skipped until they parse.
+
+For example, if `CreateOrderRequest` contains an `Address` field, searching for `Address` finds that field.
+The RPC that takes `CreateOrderRequest` appears when you search for `CreateOrderRequest`.
+
+On declarations, VS Code follows `editor.gotoLocation.alternativeDefinitionCommand`
+(default `editor.action.goToReferences`) and your navigation settings.
+
+</details>
+
+### Rich Hover Preview
+
+Hover over a message or enum to see its definition, field numbers and multiline comments.
+Nested type summaries show field, nested type and enum value counts. Click a nested type to open its definition.
+
+### Import Resolution
+
+Completion, hover, definitions and references use the same [include paths](#import-paths) as `protoc`.
+Configure them once for projects that share schemas across directories.
+
+### Workspace Refactoring
+
+Rename a message or enum across workspace files, including unopened files. The extension checks for name
+collisions and stops the rename if it can't verify a relevant reference. See [Refactoring](#refactoring) for limits.
+
+### Unsaved Documents
+
+Type completion, hover, definitions and references work before the first save.
+Save the file before running a workspace rename or compiler command.
+
+### Compilation and Validation
+
+Validate schemas on save independently of code generation. For projects with an existing build process,
+you can run a [VS Code task](#project-build-tasks) from **Compile All Protos**.
+
+## 🚀 Quick Start
+
+### Installation
+
+1. Install [vscode-proto3-next](https://marketplace.visualstudio.com/items?itemName=jay-youngn.vscode-proto3-next).
+2. Open your project folder in VS Code and select a `.proto` file.
+3. Hover over a field's message type to preview it, then press `F12` to open its definition.
+
+### Basic Configuration
+
+If your imports are relative to the workspace root, you can start navigating without any settings.
+If `import "common/address.proto";` refers to `proto/common/address.proto` in your project,
+add the `proto` directory to `.vscode/settings.json` as an include path.
+
+```json
+{
+  "protoc": {
+    "options": ["--proto_path=${workspaceFolder}/proto"]
+  }
+}
+```
+
+### Common Shortcuts
+
+| Action | Default shortcut |
+| --- | --- |
+| Go to a type definition or find references from a message declaration | `F12` or `Cmd+Click` (macOS) / `Ctrl+Click` (Windows/Linux) |
+| Find All References from a declaration or a use | `Shift+F12` |
+| Rename a message or enum | `F2` |
+
+## 🔧 Configuration
+
+### Import Paths
+
+Add one `--proto_path` or `-I` entry per include directory in `protoc.options`.
+See [Extension Settings](#extension-settings) for a multi-directory example and
+[In-Line Variables](#in-line-variables) for workspace and environment variables.
+
+### Compiler Settings
+
+For validation and compilation, install `protoc` and put it on your `PATH` or set `path` in the `protoc` object.
+Validation on save is on by default. To generate code on save, add an output option such as `--java_out=gen/java`
+and enable `compile_on_save`. See [all compiler settings and defaults](#fields).
+
+### Project Build Tasks
+
+Set `build_task` in the `protoc` object to the label of a VS Code task in a trusted workspace.
+Only **proto3: Compile All Protos** runs the task. Single-file and save-time compilation use `protoc` directly.
+See [Project builds with Make](#project-builds-with-make) for a complete example.
 
 ## 📚 Release Notes
 
-See [CHANGELOG.md](CHANGELOG.md)
+[CHANGELOG.md](CHANGELOG.md)
 
 ## Development and Packaging
+
+<details>
+<summary>Build, test and package the extension</summary>
 
 Use Node.js 18 or newer and install dependencies with `npm ci`.
 
@@ -58,6 +144,8 @@ The packaged tests download VS Code by default. Set `VSCODE_EXECUTABLE_PATH` to 
 existing VS Code executable to use a local installation, or `VSCODE_VERSION` to
 choose a test version. On macOS, the executable is typically
 `/Applications/Visual Studio Code.app/Contents/MacOS/Code` (or `Electron` on older versions).
+
+</details>
 
 -----
 
