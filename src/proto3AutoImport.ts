@@ -1,11 +1,12 @@
 import * as path from 'path';
 import * as vscode from 'vscode';
 import { getProject } from './proto3Configuration';
-import { sourceTokens } from './proto3SourceTokens';
+import { readStringSequence, sourceTokens, topLevelStatements } from './proto3SourceTokens';
 import {
   ProtoDocumentIndex,
   ProtoTypeDeclaration,
   ProtoTypeUsage,
+  resolveOptionExtension,
   resolveTypeUsage,
 } from './proto3TypeIndex';
 import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
@@ -44,32 +45,35 @@ export function importInsertion(
   let anchor = 0;
   let imports = false;
   let quote = '"';
-  for (let i = 0; i < tokens.length; i++) {
+  for (const sourceStatement of topLevelStatements(tokens)) {
+    const i = sourceStatement.startToken;
     const keyword = tokens[i];
-    if (
-      keyword.value === 'message' ||
-      keyword.value === 'enum' ||
-      keyword.value === 'service' ||
-      keyword.value === 'extend'
-    )
-      break;
     if (!['syntax', 'package', 'import'].includes(keyword.value) || keyword.kind !== 'identifier')
       continue;
     const isImport = keyword.value === 'import';
-    let end = i + 1;
-    while (end < tokens.length && tokens[end].value !== ';') end++;
-    if (!tokens[end]) continue;
+    const end = sourceStatement.nextToken - 1;
+    if (!sourceStatement.complete || tokens[end].kind !== 'symbol' || tokens[end].value !== ';')
+      continue;
     if (isImport) {
-      const imported = tokens.slice(i + 1, end).find(t => t.kind === 'string');
-      if (imported?.value === importPath) return undefined;
-      if (imported) quote = text[imported.start];
+      let start = i + 1;
+      if (tokens[start]?.kind === 'identifier' && ['public', 'weak'].includes(tokens[start].value))
+        start++;
+      const imported = readStringSequence(tokens, start);
+      if (!imported || imported.nextToken !== end) continue;
+      if (imported.value === importPath) return undefined;
+      quote = text[imported.ranges[0].start];
       anchor = tokens[end].end;
       imports = true;
     } else if (!imports) anchor = tokens[end].end;
-    i = end;
   }
   const eol = text.includes('\r\n') ? '\r\n' : '\n';
-  const escaped = importPath.replace(/\\/g, '\\\\').replace(new RegExp(quote, 'g'), `\\${quote}`);
+  const escaped = importPath
+    .replace(/\\/g, '\\\\')
+    .replace(new RegExp(quote, 'g'), `\\${quote}`)
+    .replace(/\r/g, '\\r')
+    .replace(/\n/g, '\\n')
+    .replace(/\t/g, '\\t')
+    .replace(/\0/g, '\\0');
   const statement = `import ${quote}${escaped}${quote};`;
   if (!anchor) {
     const first = tokens[0]?.start ?? text.length;
@@ -369,8 +373,9 @@ export class Proto3AutoImport implements vscode.Disposable {
       }
     }
     for (const usage of index.usages) {
-      const before = resolveTypeUsage(index, usage, visible);
-      const after = resolveTypeUsage(index, usage, merged);
+      const resolve = usage.kind === 'option' ? resolveOptionExtension : resolveTypeUsage;
+      const before = resolve(index, usage, visible);
+      const after = resolve(index, usage, merged);
       if (before && (before.uri !== after?.uri || before.fullName !== after.fullName))
         return undefined;
     }

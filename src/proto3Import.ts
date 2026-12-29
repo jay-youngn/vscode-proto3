@@ -1,6 +1,6 @@
 import type * as vscode from 'vscode';
 import { importCandidates } from './proto3Configuration';
-import { sourceTokens } from './proto3SourceTokens';
+import { readStringSequence, sourceTokens, topLevelStatements } from './proto3SourceTokens';
 import { ProtoDocumentIndex, parseProtoDocument, findTypeAtOffset } from './proto3TypeIndex';
 import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
 
@@ -12,21 +12,16 @@ export function importAt(text: string, offset: number, index?: ProtoDocumentInde
         (item.range && offset >= item.range.start && offset < item.range.end)
     )?.path;
   const tokens = sourceTokens(text);
-  const i = tokens.findIndex(t => t.kind === 'string' && offset >= t.start && offset < t.end);
-  if (i < 1) return;
-  let first = i;
-  while (first > 0 && tokens[first - 1].kind === 'string') first--;
-  const previous = tokens[first - 1];
-  const isModifier =
-    previous?.kind === 'identifier' && (previous.value === 'public' || previous.value === 'weak');
-  const keyword = isModifier ? tokens[first - 2] : previous;
-  if (keyword?.kind !== 'identifier' || keyword.value !== 'import') return;
-  let end = first;
-  while (tokens[end]?.kind === 'string') end++;
-  return tokens
-    .slice(first, end)
-    .map(part => part.value)
-    .join('');
+  for (const statement of topLevelStatements(tokens)) {
+    const keyword = tokens[statement.startToken];
+    if (keyword.kind !== 'identifier' || keyword.value !== 'import') continue;
+    let start = statement.startToken + 1;
+    if (tokens[start]?.kind === 'identifier' && ['public', 'weak'].includes(tokens[start].value))
+      start++;
+    const sequence = readStringSequence(tokens, start);
+    if (sequence?.ranges.some(range => offset >= range.start && offset < range.end))
+      return sequence.value;
+  }
 }
 
 export async function resolveImport(

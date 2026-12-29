@@ -356,6 +356,158 @@ extend google.protobuf.FileOptions { Payload payload=50001; }`,
   );
 }
 
+async function assertReleaseRenameSafety(folder: vscode.WorkspaceFolder, protoc: string) {
+  const root = folder.uri.fsPath;
+  const set = path.join(root, 'release-rename.pb');
+  const open = async (name: string, text: string) => {
+    const file = path.join(root, name);
+    await fs.writeFile(file, text);
+    return vscode.workspace.openTextDocument(file);
+  };
+  const descriptor = async (name: string) => {
+    execFileSync(protoc, ['-I', root, `--descriptor_set_out=${set}`, name]);
+    return execFileSync(protoc, ['--decode_raw'], {
+      input: await fs.readFile(set),
+      encoding: 'utf8',
+    });
+  };
+  const rename = (document: vscode.TextDocument, name: string, replacement: string) =>
+    vscode.commands.executeCommand<vscode.WorkspaceEdit>(
+      'vscode.executeDocumentRenameProvider',
+      document.uri,
+      positionOf(document, `${name} {`),
+      replacement
+    );
+  const options = await open(
+    'release-options.proto',
+    `syntax="proto2"; package review;
+import "google/protobuf/descriptor.proto";
+message Bag { extensions 100 to max; }
+message Choice { optional bool yes=1; }
+message Opts {
+  extend google.protobuf.FileOptions { optional bool flag=50001; }
+  extend Bag { optional Choice nested=100; }
+}
+extend google.protobuf.FileOptions { optional Bag bag=50002; }
+option (Opts.flag) = true;
+option (bag) = { [review.Opts.nested] < yes: true > };`
+  );
+  const caller = await open(
+    'release-caller.proto',
+    `syntax="proto2"; import "release-options.proto"; option (.review.Opts.flag) = true;`
+  );
+  const group = await open(
+    'release-group.proto',
+    `syntax="proto2"; package review;
+message Old {}
+message Record { optional group Entry = 1 [deprecated=true] { optional Old payload = 2; } }`
+  );
+  try {
+    assert.match(await descriptor('release-options.proto'), /50001: 1/);
+    assert.match(await descriptor('release-options.proto'), /50002\s*{\s*100\s*{\s*1: 1/);
+    assert.match(await descriptor('release-caller.proto'), /50001: 1/);
+    assert.match(await descriptor('release-group.proto'), /6: "\.review\.Old"/);
+    const refs = await vscode.commands.executeCommand<vscode.Location[]>(
+      'vscode.executeReferenceProvider',
+      options.uri,
+      positionOf(options, 'Opts {')
+    );
+    assert.ok(refs?.some(location => location.uri.toString() === caller.uri.toString()));
+    const invalid = path.join(root, 'release-unresolved.proto');
+    await fs.writeFile(
+      invalid,
+      'syntax="proto2"; package review; import "release-options.proto"; option (Opts.missing) = true;'
+    );
+    const original = options.getText();
+    try {
+      const rejected = await rename(options, 'Opts', 'Renamed').then(
+        result => !result || !result.entries().length,
+        () => true
+      );
+      assert.ok(rejected, 'Unresolved option must not return partial rename edits');
+      assert.strictEqual(options.getText(), original);
+      assert.strictEqual(await fs.readFile(options.uri.fsPath, 'utf8'), original);
+    } finally {
+      await fs.unlink(invalid);
+    }
+    const optionEdit = await rename(options, 'Opts', 'Renamed');
+    assert.strictEqual(optionEdit?.get(options.uri).length, 3);
+    assert.strictEqual(optionEdit?.get(caller.uri).length, 1);
+    assert.ok(optionEdit && (await vscode.workspace.applyEdit(optionEdit)));
+    assert.ok(await options.save());
+    assert.ok(await caller.save());
+    assert.match(options.getText(), /\(Renamed\.flag\).*\n.*\[review\.Renamed\.nested\]/);
+    assert.match(caller.getText(), /\(\.review\.Renamed\.flag\)/);
+    assert.match(await descriptor('release-options.proto'), /50001: 1/);
+    assert.match(await descriptor('release-options.proto'), /50002\s*{\s*100\s*{\s*1: 1/);
+    assert.match(await descriptor('release-caller.proto'), /50001: 1/);
+    const groupEdit = await rename(group, 'Old', 'RenamedGroupPayload');
+    assert.strictEqual(groupEdit?.get(group.uri).length, 2);
+    assert.ok(groupEdit && (await vscode.workspace.applyEdit(groupEdit)));
+    assert.ok(await group.save());
+    assert.match(await descriptor('release-group.proto'), /6: "\.review\.RenamedGroupPayload"/);
+  } finally {
+    await fs.unlink(set);
+  }
+  console.log('PROTO3_RELEASE_RENAME_SUCCESS: option and group bindings, and refusal are verified');
+}
+
+async function assertSplitImportCompletion(folder: vscode.WorkspaceFolder) {
+  const root = folder.uri.fsPath;
+  await fs.mkdir(path.join(root, 'release-schemas'));
+  await fs.writeFile(
+    path.join(root, 'release-schemas', 'payload.proto'),
+    'syntax="proto3"; message ReviewPayload {}'
+  );
+  const start = 'syntax="proto3"; import "release-schemas/" /* preserved */ \'pay';
+  const file = path.join(root, 'release-import.proto');
+  await fs.writeFile(file, `${start}wrong' ".proto";`);
+  const document = await vscode.workspace.openTextDocument(file);
+  const list = await vscode.commands.executeCommand<vscode.CompletionList>(
+    'vscode.executeCompletionItemProvider',
+    document.uri,
+    document.positionAt(start.length)
+  );
+  const candidate = list?.items.find(item => item.label === 'release-schemas/payload.proto');
+  assert.ok(
+    candidate?.range && typeof candidate.insertText === 'string',
+    JSON.stringify({ candidate, labels: list?.items.map(item => item.label) })
+  );
+  const range = 'replacing' in candidate.range ? candidate.range.replacing : candidate.range;
+  const edit = new vscode.WorkspaceEdit();
+  edit.replace(document.uri, range, candidate.insertText);
+  assert.ok(await vscode.workspace.applyEdit(edit));
+  assert.strictEqual(document.getText(), `${start}load' ".proto";`);
+  console.log('PROTO3_SPLIT_COMPLETION_SUCCESS: actual edit preserves neighboring segments');
+}
+
+async function assertLatePackageCompatibility(folder: vscode.WorkspaceFolder, protoc: string) {
+  const root = folder.uri.fsPath;
+  const file = path.join(root, 'review-late-package.proto');
+  const set = path.join(root, 'review-late-package.pb');
+  const source = `syntax="proto3";
+import "google/protobuf/descriptor.proto";
+message Owner { extend google.protobuf.FileOptions { bool package = 50003; } }
+option (Owner.package) = true;
+message Thing {}
+message Holder { Thing value = 1; }
+package late.review;`;
+  try {
+    await fs.writeFile(file, source);
+    execFileSync(protoc, ['-I', root, `--descriptor_set_out=${set}`, file]);
+    const raw = execFileSync(protoc, ['--decode_raw'], {
+      input: await fs.readFile(set),
+      encoding: 'utf8',
+    });
+    assert.match(raw, /6: "\.late\.review\.Thing"/);
+    const doc = await vscode.workspace.openTextDocument(file);
+    await assertDefinition(doc, 'Thing value', doc, 'Thing {');
+  } finally {
+    await fs.rm(set, { force: true });
+  }
+  console.log('PROTO3_LATE_PACKAGE_SUCCESS: host definition agrees with the protoc descriptor');
+}
+
 async function assertEditing(folder: vscode.WorkspaceFolder) {
   const w = vscode.workspace;
   const config = async (options: Record<string, unknown>) =>
@@ -470,8 +622,12 @@ async function assertEditing(folder: vscode.WorkspaceFolder) {
     assert.ok(edits?.length, 'Configured formatter must return edits');
   }
   const protoc = process.env.PROTO3_TEST_PROTOC;
+  await config({});
+  await assertSplitImportCompletion(folder);
   if (!protoc) return;
   await assertExtensionRename(folder, protoc);
+  await assertReleaseRenameSafety(folder, protoc);
+  await assertLatePackageCompatibility(folder, protoc);
   const output = path.join(folder.uri.fsPath, 'out');
   await fs.mkdir(output);
   const background = await w.openTextDocument(

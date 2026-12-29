@@ -27,6 +27,48 @@ function fixture(open: boolean) {
 }
 
 suite('Semantic rename', () => {
+  test('rewrites custom option owners across imports without editing the extension field', () => {
+    const declaration = parseProtoDocument(
+      'options.proto',
+      'syntax="proto3"; package demo; import "google/protobuf/descriptor.proto"; message Opts { extend google.protobuf.FileOptions { bool flag = 50001; } } option (Opts.flag) = true;'
+    )!;
+    const caller = parseProtoDocument(
+      'caller.proto',
+      'syntax="proto3"; package client; import "options.proto"; option (.demo.Opts.flag) = true;'
+    )!;
+    const edits = planRename(
+      new Map([
+        [declaration, [declaration]],
+        [caller, [caller, declaration]],
+      ]),
+      { uri: declaration.uri, fullName: 'demo.Opts' },
+      'Renamed'
+    );
+    assert.deepStrictEqual(
+      edits.get(declaration)?.map(range => declaration.text.slice(range.start, range.end)),
+      ['Opts', 'Opts']
+    );
+    assert.deepStrictEqual(
+      edits.get(caller)?.map(range => caller.text.slice(range.start, range.end)),
+      ['Opts']
+    );
+  });
+
+  test('rewrites bound field types inside recursively nested proto2 groups', () => {
+    const index = parseProtoDocument(
+      'group.proto',
+      'syntax="proto2"; message Old {} message Record { optional group Entry = 1 { repeated group Inner = 2 { required Old payload = 3; } } }'
+    )!;
+    const edits = planRename(
+      new Map([[index, [index]]]),
+      { uri: index.uri, fullName: 'Old' },
+      'Renamed'
+    );
+    assert.deepStrictEqual(
+      edits.get(index)?.map(range => index.text.slice(range.start, range.end)),
+      ['Old', 'Old']
+    );
+  });
   for (const opened of [false, true])
     test('rewrites only bound tokens with caller open=' + opened, async () => {
       const { workspace } = fixture(opened);
@@ -74,6 +116,111 @@ suite('Semantic rename', () => {
   test('refuses declarations outside the searched workspace', async () => {
     const { workspace } = fixture(false);
     await assert.rejects(workspace.renameWorkspace({ ...target, uri: 'external.proto' }, token));
+  });
+
+  test('refuses unresolved options that spell the target owner but not unrelated options', () => {
+    const declaration = parseProtoDocument(
+      'model.proto',
+      'syntax="proto3"; package model; message Opts {}'
+    )!;
+    const target = { uri: declaration.uri, fullName: 'model.Opts' };
+    const caller = (option: string) =>
+      parseProtoDocument(
+        'caller.proto',
+        `syntax="proto3"; import "model.proto"; option (${option}) = true;`
+      )!;
+    const unrelated = caller('other.missing');
+    assert.strictEqual(
+      planRename(
+        new Map([
+          [declaration, [declaration]],
+          [unrelated, [unrelated, declaration]],
+        ]),
+        target,
+        'New'
+      ).size,
+      1
+    );
+    const unresolved = caller('model.Opts.missing');
+    assert.throws(
+      () =>
+        planRename(
+          new Map([
+            [declaration, [declaration]],
+            [unresolved, [unresolved, declaration]],
+          ]),
+          target,
+          'New'
+        ),
+      /Unresolved reference model\.Opts\.missing in caller\.proto/
+    );
+  });
+
+  test('does not touch a same-named owner bound to a different option extension', () => {
+    const make = (pkg: string) =>
+      parseProtoDocument(
+        `${pkg}.proto`,
+        `syntax="proto2"; package ${pkg}; import "google/protobuf/descriptor.proto";
+message Opts { extend google.protobuf.FileOptions { optional bool flag = 50001; } }`
+      )!;
+    const target = make('model');
+    const other = make('caller');
+    const consumer = parseProtoDocument(
+      'uses.proto',
+      'syntax="proto2"; package caller; import "model.proto"; import "caller.proto"; option (Opts.flag)=true; option (.model.Opts.flag)=true;'
+    )!;
+    const visible = [consumer, target, other];
+    const edits = planRename(
+      new Map([
+        [target, [target]],
+        [consumer, visible],
+      ]),
+      { uri: target.uri, fullName: 'model.Opts' },
+      'New'
+    );
+    assert.deepStrictEqual(
+      edits.get(consumer)?.map(range => range.start),
+      [consumer.text.lastIndexOf('Opts')]
+    );
+  });
+
+  test('refuses a relevant unresolved field type inside a group', () => {
+    const index = parseProtoDocument(
+      'opaque.proto',
+      'syntax="proto2"; message Old {} message Record { optional group Entry = 1 { optional broken.Old payload = 2; } }'
+    )!;
+    assert.throws(
+      () => planRename(new Map([[index, [index]]]), { uri: index.uri, fullName: 'Old' }, 'New'),
+      /Unresolved reference broken\.Old in opaque\.proto/
+    );
+  });
+
+  test('binds aggregate extensions relative to the payload rather than a same-named caller owner', () => {
+    const model = parseProtoDocument(
+      'model.proto',
+      `syntax="proto2"; package demo; import "google/protobuf/descriptor.proto";
+message Bag { extensions 100 to max; }
+message Opts { extend Bag { optional bool flag=100; } }
+extend google.protobuf.FileOptions { optional Bag bag=50001; }`
+    )!;
+    const caller = parseProtoDocument(
+      'caller.proto',
+      `syntax="proto2"; package client; import "model.proto";
+message Opts { extend demo.Bag { optional bool flag=101; } }
+option (demo.bag) = { [Opts.flag]: true [client.Opts.flag]: false };`
+    )!;
+    const edits = planRename(
+      new Map([
+        [model, [model]],
+        [caller, [caller, model]],
+      ]),
+      { uri: model.uri, fullName: 'demo.Opts' },
+      'New'
+    );
+    assert.deepStrictEqual(
+      edits.get(caller)?.map(range => range.start),
+      [caller.text.indexOf('[Opts.flag]') + 1]
+    );
   });
 
   test('renames extend targets and field types while preserving unrelated unresolved targets', async () => {

@@ -9,6 +9,7 @@ import {
   ProtoTypeDeclaration,
   ProtoTypeIdentity,
   resolveTypeUsage,
+  boundSegments,
 } from './proto3TypeIndex';
 
 export interface ProtoDocumentSnapshot {
@@ -113,7 +114,11 @@ export class Proto3TypeWorkspace {
       for (const usage of index.usages) {
         if (this.cancelled(token)) return [];
         const resolved = resolveTypeUsage(index, usage, visible);
-        if (resolved?.uri === target.uri && resolved.fullName === target.fullName) {
+        if (resolved?.uri !== target.uri) continue;
+        if (usage.kind === 'option') {
+          const bound = boundSegments(usage, resolved).find(s => s.fullName === target.fullName);
+          if (bound) matches.push({ index, range: bound.range });
+        } else if (resolved.fullName === target.fullName) {
           matches.push({ index, range: usage.range });
         }
       }

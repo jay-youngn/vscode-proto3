@@ -1,5 +1,11 @@
 import { Enum, Field, MapField, Namespace, Service, Type, parse, types } from 'protobufjs';
-import { emptyFieldOptions, sourceTokens, SourceToken } from './proto3SourceTokens';
+import {
+  emptyFieldOptions,
+  readStringSequence,
+  sourceTokens,
+  SourceToken,
+  topLevelStatements,
+} from './proto3SourceTokens';
 
 export interface ProtoSourceRange {
   /** UTF-16 source offsets; end is exclusive. */
@@ -35,6 +41,7 @@ export interface ProtoTypeDeclaration extends ProtoTypeIdentity {
   fields: ProtoFieldInfo[];
   values: ProtoEnumValueInfo[];
   nestedTypes: ProtoTypeDeclaration[];
+  group?: true;
 }
 
 export interface ProtoTypeUsage {
@@ -42,8 +49,23 @@ export interface ProtoTypeUsage {
   segments?: ProtoSourceRange[];
   scope: string;
   range: ProtoSourceRange;
-  kind: 'field' | 'request' | 'response' | 'extend';
+  kind: 'field' | 'request' | 'response' | 'extend' | 'option';
   owner: string;
+  extensionName?: string;
+  aggregate?: AggregateContext;
+  opaque?: true;
+}
+
+interface AggregateContext {
+  option?: ProtoTypeUsage;
+  path: (string | ProtoTypeUsage)[];
+}
+
+interface ProtoExtensionDeclaration extends ProtoTypeIdentity {
+  range: ProtoSourceRange;
+  scope: string;
+  extendee: SourceType;
+  valueType: SourceType;
 }
 
 export interface ProtoImport {
@@ -70,12 +92,79 @@ interface SourceType {
   next: number;
 }
 
+function isSymbol(token: SourceToken | undefined, value: string): boolean {
+  return token?.kind === 'symbol' && token.value === value;
+}
+
+function readSourceType(tokens: readonly SourceToken[], at: number): SourceType | undefined {
+  const first = tokens[at];
+  if (!first) return;
+  const absolute = isSymbol(first, '.');
+  if (absolute) at++;
+  if (tokens[at]?.kind !== 'identifier') return;
+  const segments = [tokens[at++]];
+  while (isSymbol(tokens[at], '.') && tokens[at + 1]?.kind === 'identifier') {
+    segments.push(tokens[at + 1]);
+    at += 2;
+  }
+  return {
+    name: (absolute ? '.' : '') + segments.map(token => token.value).join('.'),
+    segments,
+    range: { start: first.start, end: tokens[at - 1].end },
+    next: at,
+  };
+}
+
+function optionNameAt(tokens: readonly SourceToken[], at: number, aggregate: boolean) {
+  const option = readSourceType(tokens, at + 1);
+  if (!option || !isSymbol(tokens[option.next], aggregate ? ']' : ')')) return;
+  const after = tokens[option.next + 1];
+  if (after?.kind === 'symbol' && (aggregate ? [':', '{', '<'] : ['=', '.']).includes(after.value))
+    return option;
+}
+
+function groupHeaderAt(tokens: readonly SourceToken[], start: number) {
+  const [label, group, name, equals] = tokens.slice(start, start + 4);
+  if (
+    label?.kind !== 'identifier' ||
+    !['optional', 'required', 'repeated'].includes(label.value) ||
+    group?.kind !== 'identifier' ||
+    group.value !== 'group' ||
+    name?.kind !== 'identifier' ||
+    !isSymbol(equals, '=')
+  )
+    return;
+  let open = start + 4;
+  if (tokens[open]?.kind !== 'symbol' || !/^\d+$/.test(tokens[open].value)) return;
+  open++;
+  if (
+    tokens[open]?.kind === 'identifier' &&
+    /^x[\da-f]+$/i.test(tokens[open].value) &&
+    tokens[open - 1].value === '0' &&
+    tokens[open].start === tokens[open - 1].end
+  )
+    open++;
+  let optionsStart: number | undefined;
+  if (isSymbol(tokens[open], '[')) {
+    optionsStart = open;
+    let depth = 0;
+    do {
+      if (isSymbol(tokens[open], '[')) depth++;
+      if (isSymbol(tokens[open], ']')) depth--;
+      open++;
+    } while (depth && open < tokens.length);
+  }
+  if (isSymbol(tokens[open], '{')) return { name, open, optionsStart };
+}
+
 interface ResolutionSymbols {
   names: Set<string>;
   declarations: Map<string, ProtoTypeDeclaration[]>;
+  extensions: Map<string, ProtoExtensionDeclaration[]>;
 }
 
 const documentSymbols = new WeakMap<ProtoDocumentIndex, Set<string>>();
+const documentExtensions = new WeakMap<ProtoDocumentIndex, ProtoExtensionDeclaration[]>();
 const documentTokens = new WeakMap<ProtoDocumentIndex, SourceToken[]>();
 const resolutionCache = new WeakMap<
   ProtoDocumentIndex,
@@ -97,6 +186,7 @@ class SourceIndexBuilder {
   private readonly reflectedServices = new Map<string, Service>();
   private readonly reflectedExtensions = new Map<string, Field>();
   readonly symbols = new Set<string>();
+  readonly extensions: ProtoExtensionDeclaration[] = [];
 
   constructor(
     private readonly index: ProtoDocumentIndex,
@@ -143,8 +233,9 @@ class SourceIndexBuilder {
 
   private readMembers(
     scope: string,
-    mode: 'root' | 'message' | 'enum' | 'service' | 'oneof' | 'extend',
-    parent?: ProtoTypeDeclaration
+    mode: 'root' | 'message' | 'enum' | 'service' | 'oneof' | 'extend' | 'rpc',
+    parent?: ProtoTypeDeclaration,
+    extendee?: SourceType
   ): void {
     while (this.cursor < this.tokens.length) {
       const keyword = this.tokens[this.cursor].value;
@@ -162,7 +253,7 @@ class SourceIndexBuilder {
         (mode === 'root' || mode === 'message') &&
         (keyword === 'message' || keyword === 'enum')
       ) {
-        this.readDeclaration(scope, keyword, parent);
+        this.readDeclaration(scope, parent);
       } else if (mode === 'root' && keyword === 'service') {
         const name = this.tokens[this.cursor + 1];
         if (name && this.tokens[this.cursor + 2]?.value === '{') {
@@ -184,11 +275,20 @@ class SourceIndexBuilder {
         this.readRpc(scope);
       } else if ((mode === 'root' || mode === 'message') && keyword === 'extend') {
         this.readExtension(scope);
+      } else if (
+        mode === 'message' &&
+        parent &&
+        ['optional', 'required', 'repeated'].includes(keyword) &&
+        this.tokens[this.cursor + 1]?.value === 'group' &&
+        this.tokens[this.cursor + 2]?.kind === 'identifier' &&
+        this.tokens[this.cursor + 3]?.value === '='
+      ) {
+        this.readGroup(scope, parent);
       } else {
         if ((mode === 'message' || mode === 'oneof') && parent) {
           this.readField(scope, parent);
-        } else if (mode === 'extend') {
-          this.readExtensionField(scope);
+        } else if (mode === 'extend' && extendee) {
+          this.readExtensionField(scope, extendee);
         } else if (mode === 'enum' && parent && this.tokens[this.cursor + 1]?.value === '=') {
           const value = parent.values.find(v => v.name === keyword);
           if (value) {
@@ -196,7 +296,7 @@ class SourceIndexBuilder {
             value.range = { start, end };
           }
         }
-        this.skipStatement();
+        this.skipStatement(scope);
       }
     }
   }
@@ -211,17 +311,13 @@ class SourceIndexBuilder {
     if (kind !== 'normal') {
       at++;
     }
-    const path = this.tokens[at];
-    if (path?.kind === 'string') {
-      const parts = [path];
-      while (this.tokens[at + parts.length]?.kind === 'string') {
-        parts.push(this.tokens[at + parts.length]);
-      }
+    const path = readStringSequence(this.tokens, at);
+    if (path) {
       this.index.imports.push({
-        path: parts.map(part => part.value).join(''),
+        path: path.value,
         kind,
-        range: { start: path.start, end: path.end },
-        ranges: parts.map(part => ({ start: part.start, end: part.end })),
+        range: path.ranges[0],
+        ranges: path.ranges,
       });
     }
     this.skipStatement();
@@ -235,25 +331,79 @@ class SourceIndexBuilder {
     }
     this.addUsage(target, scope, 'extend', target.name);
     this.cursor = target.next + 1;
-    this.readMembers(scope, 'extend');
+    this.readMembers(scope, 'extend', undefined, target);
   }
 
-  private readExtensionField(scope: string): void {
+  private readExtensionField(scope: string, extendee: SourceType): void {
     let at = this.cursor;
     if (['optional', 'required', 'repeated'].includes(this.tokens[at].value)) at++;
     const fieldType = this.readType(at);
     if (!fieldType) return;
     const name = this.tokens[fieldType.next];
     if (name?.kind !== 'identifier' || this.tokens[fieldType.next + 1]?.value !== '=') return;
-    const reflected = this.reflectedExtensions.get(qualify(scope, name.value));
-    this.addUsage(fieldType, scope, 'field', qualify(scope, reflected?.name ?? name.value));
+    const fullName = qualify(scope, name.value);
+    const reflected = this.reflectedExtensions.get(fullName);
+    if (reflected?.extend === extendee.name && reflected.type === fieldType.name) {
+      this.extensions.push({
+        uri: this.index.uri,
+        fullName,
+        range: name,
+        scope,
+        extendee,
+        valueType: fieldType,
+      });
+    }
+    this.addUsage(fieldType, scope, 'field', fullName);
   }
 
-  private readDeclaration(
-    scope: string,
-    kind: 'message' | 'enum',
-    parent?: ProtoTypeDeclaration
-  ): void {
+  private readGroup(scope: string, parent: ProtoTypeDeclaration): void {
+    const name = this.tokens[this.cursor + 2];
+    const reflectedName = name.value[0].toUpperCase() + name.value.slice(1);
+    const fullName = qualify(scope, reflectedName);
+    const reflected = this.reflectedTypes.get(fullName);
+    const header = groupHeaderAt(this.tokens, this.cursor);
+    const enclosing = this.reflectedTypes.get(scope);
+    if (
+      header &&
+      reflected instanceof Type &&
+      'group' in reflected &&
+      reflected.group === true &&
+      enclosing instanceof Type &&
+      enclosing.fields[name.value[0].toLowerCase() + name.value.slice(1)]?.type === reflectedName
+    ) {
+      if (header.optionsStart !== undefined) {
+        this.cursor = header.optionsStart;
+        this.skipStatement(scope, header.open);
+      }
+      this.readReflectedDeclaration(reflected, name, fullName, header.open, parent, true);
+      return;
+    }
+    const start = this.cursor;
+    this.skipStatement(scope);
+    let body = header?.open ?? start;
+    while (body < this.cursor && this.tokens[body].value !== '{') body++;
+    for (let at = body + 1; at < this.cursor; at++) {
+      const type = this.readType(at);
+      if (
+        type &&
+        this.tokens[type.next]?.kind === 'identifier' &&
+        this.tokens[type.next + 1]?.value === '=' &&
+        !isScalar(type.name)
+      ) {
+        this.index.usages.push({
+          typeName: type.name,
+          range: type.range,
+          scope: fullName,
+          kind: 'field',
+          owner: fullName,
+          opaque: true,
+        });
+        at = type.next;
+      }
+    }
+  }
+
+  private readDeclaration(scope: string, parent?: ProtoTypeDeclaration): void {
     const name = this.tokens[this.cursor + 1];
     const fullName = name ? qualify(scope, name.value) : '';
     const reflected = this.reflectedTypes.get(fullName);
@@ -261,6 +411,18 @@ class SourceIndexBuilder {
       this.skipStatement();
       return;
     }
+    this.readReflectedDeclaration(reflected, name, fullName, this.cursor + 2, parent);
+  }
+
+  private readReflectedDeclaration(
+    reflected: Type | Enum,
+    name: SourceToken,
+    fullName: string,
+    open: number,
+    parent?: ProtoTypeDeclaration,
+    group?: true
+  ): void {
+    const kind = reflected instanceof Type ? 'message' : 'enum';
     const declaration: ProtoTypeDeclaration = {
       uri: this.index.uri,
       fullName,
@@ -287,40 +449,16 @@ class SourceIndexBuilder {
             }))
           : [],
       nestedTypes: [],
+      ...(group ? { group } : {}),
     };
     this.index.types.push(declaration);
     parent?.nestedTypes.push(declaration);
-    this.cursor += 3;
+    this.cursor = open + 1;
     this.readMembers(fullName, kind, declaration);
   }
 
   private readType(at: number): SourceType | undefined {
-    const first = this.tokens[at];
-    if (!first) {
-      return undefined;
-    }
-    const segments: ProtoSourceRange[] = [];
-    let name = '';
-    if (first.value === '.') {
-      name = '.';
-      at++;
-    }
-    if (this.tokens[at]?.kind !== 'identifier') {
-      return undefined;
-    }
-    segments.push(this.tokens[at]);
-    name += this.tokens[at++].value;
-    while (this.tokens[at]?.value === '.' && this.tokens[at + 1]?.kind === 'identifier') {
-      segments.push(this.tokens[at + 1]);
-      name += `.${this.tokens[at + 1].value}`;
-      at += 2;
-    }
-    return {
-      name,
-      segments,
-      range: { start: first.start, end: this.tokens[at - 1].end },
-      next: at,
-    };
+    return readSourceType(this.tokens, at);
   }
 
   private readField(scope: string, declaration: ProtoTypeDeclaration): void {
@@ -358,6 +496,9 @@ class SourceIndexBuilder {
       field.type !== fieldType.name ||
       field.map !== map
     ) {
+      if (declaration.group && name?.kind === 'identifier' && this.tokens[at + 1]?.value === '=') {
+        this.addUsage(fieldType, scope, 'field', qualify(scope, name.value), true);
+      }
       return;
     }
     const info = declaration.fields.find(candidate => candidate.name === name.value);
@@ -403,6 +544,11 @@ class SourceIndexBuilder {
       this.addUsage(request, scope, 'request', owner);
       this.addUsage(response, scope, 'response', owner);
       this.cursor = response.next + 1;
+      if (this.tokens[this.cursor]?.value === '{') {
+        this.cursor++;
+        this.readMembers(scope, 'rpc');
+        return;
+      }
     }
     this.skipStatement();
   }
@@ -411,7 +557,8 @@ class SourceIndexBuilder {
     source: SourceType,
     scope: string,
     kind: ProtoTypeUsage['kind'],
-    owner: string
+    owner: string,
+    opaque?: true
   ): void {
     if (!isScalar(source.name)) {
       this.index.usages.push({
@@ -421,14 +568,42 @@ class SourceIndexBuilder {
         range: source.range,
         kind,
         owner,
+        ...(opaque ? { opaque } : {}),
       });
     }
   }
 
-  private skipStatement(): void {
+  private readOptionUsage(at: number, scope: string, aggregate?: AggregateContext) {
+    const option = optionNameAt(this.tokens, at, !!aggregate);
+    if (!option) return;
+    const lastDot = option.name.lastIndexOf('.');
+    const segments = option.segments.slice(0, -1);
+    const usage: ProtoTypeUsage = {
+      typeName: lastDot > 0 ? option.name.slice(0, lastDot) : '',
+      extensionName: option.name,
+      segments,
+      scope,
+      range: segments.length
+        ? { start: option.range.start, end: segments[segments.length - 1].end }
+        : option.range,
+      kind: 'option',
+      owner: scope,
+      ...(aggregate ? { aggregate } : {}),
+    };
+    this.index.usages.push(usage);
+    return { usage, close: option.next };
+  }
+
+  private skipStatement(scope?: string, limit = this.tokens.length): void {
     const stack: string[] = [];
-    const pairs: Record<string, string> = { '{': '}', '[': ']', '(': ')' };
-    while (this.cursor < this.tokens.length) {
+    const pairs: Record<string, string> = { '{': '}', '[': ']', '(': ')', '<': '>' };
+    const startsOption = this.tokens[this.cursor]?.value === 'option';
+    let optionContext = startsOption;
+    let directOption: ReturnType<SourceIndexBuilder['readOptionUsage']>;
+    const aggregates: { depth: number; context: AggregateContext }[] = [];
+    const lists = new Map<number, AggregateContext>();
+    const extensionKeys = new Map<number, ProtoTypeUsage>();
+    while (this.cursor < limit) {
       const token = this.tokens[this.cursor];
       if (token.kind === 'string') {
         this.cursor++;
@@ -437,6 +612,48 @@ class SourceIndexBuilder {
       if (token.value === '}' && stack.length === 0) {
         return;
       }
+      if (scope !== undefined) {
+        if (token.value === '[' && stack.length === 0) optionContext = true;
+        const previous = this.tokens[this.cursor - 1];
+        if (
+          token.value === '(' &&
+          optionContext &&
+          ((startsOption &&
+            !stack.length &&
+            (previous?.value === 'option' || isSymbol(previous, '.'))) ||
+            (stack.length === 1 && stack[0] === ']' && ['[', ',', '.'].includes(previous?.value)))
+        )
+          directOption = this.readOptionUsage(this.cursor, scope);
+        const containing = aggregates[aggregates.length - 1]?.context;
+        const childContext = (parent: AggregateContext): AggregateContext => {
+          const property = this.cursor - (isSymbol(previous, ':') ? 2 : 1);
+          const key = extensionKeys.get(property);
+          const field = this.tokens[property];
+          return key || field?.kind === 'identifier'
+            ? { option: parent.option, path: [...parent.path, key ?? field.value] }
+            : { path: [] };
+        };
+        if (token.value === '[' && containing) {
+          const key = this.readOptionUsage(this.cursor, scope, containing);
+          if (key) extensionKeys.set(key.close, key.usage);
+          else if (isSymbol(previous, ':')) lists.set(stack.length + 1, childContext(containing));
+        }
+        if (optionContext && (token.value === '{' || token.value === '<')) {
+          let context: AggregateContext | undefined;
+          if (containing) {
+            context = lists.get(stack.length) ?? childContext(containing);
+          } else if (isSymbol(previous, '=')) {
+            const path: string[] = [];
+            let at = (directOption?.close ?? this.cursor) + 1;
+            while (isSymbol(this.tokens[at], '.') && this.tokens[at + 1]?.kind === 'identifier') {
+              path.push(this.tokens[at + 1].value);
+              at += 2;
+            }
+            context = { option: at === this.cursor - 1 ? directOption?.usage : undefined, path };
+          }
+          if (context) aggregates.push({ depth: stack.length + 1, context });
+        }
+      }
       this.cursor++;
       if (token.value === ';' && stack.length === 0) {
         return;
@@ -444,13 +661,88 @@ class SourceIndexBuilder {
       if (pairs[token.value]) {
         stack.push(pairs[token.value]);
       } else if (token.value === stack[stack.length - 1]) {
+        if (aggregates[aggregates.length - 1]?.depth === stack.length) aggregates.pop();
+        lists.delete(stack.length);
         stack.pop();
-        if (token.value === '}' && stack.length === 0) {
+        if (token.value === '}' && stack.length === 0 && !startsOption) {
           return;
         }
       }
     }
   }
+}
+
+function reflectionOptionEdits(text: string, tokens: SourceToken[]) {
+  const edits: (ProtoSourceRange & { value: string })[] = [];
+  const groups: ProtoSourceRange[] = [];
+  const aggregateDelimiters: string[] = [];
+  for (let at = 0; at < tokens.length; at++) {
+    const token = tokens[at];
+    const previous = tokens[at - 1];
+    if (token.kind === 'identifier' && ['optional', 'required', 'repeated'].includes(token.value)) {
+      const group = groupHeaderAt(tokens, at);
+      if (group?.optionsStart !== undefined)
+        groups.push({ start: tokens[group.optionsStart].start, end: tokens[group.open - 1].end });
+    }
+    if (isSymbol(token, '{') && (aggregateDelimiters.length || isSymbol(previous, '='))) {
+      aggregateDelimiters.push('}');
+    } else if (aggregateDelimiters.length && isSymbol(token, '<')) {
+      aggregateDelimiters.push('>');
+      edits.push({ ...token, value: '{' });
+    } else if (isSymbol(token, aggregateDelimiters[aggregateDelimiters.length - 1])) {
+      aggregateDelimiters.pop();
+      if (token.value === '>') edits.push({ ...token, value: '}' });
+    }
+    if (aggregateDelimiters.length && isSymbol(token, '[')) {
+      const option = optionNameAt(tokens, at, true);
+      if (option) {
+        // protobufjs rejects text-format extension keys. Reflection only needs the
+        // declarations; the source scanner still indexes the untouched extension name.
+        const end = tokens[option.next].end;
+        const value = text.slice(token.start, end).replace(/[^\r\n]/g, ' ');
+        edits.push({ start: token.start, end, value: 'x' + value.slice(1) });
+      }
+    } else if (
+      isSymbol(token, '(') &&
+      ((previous?.kind === 'identifier' && previous.value === 'option') ||
+        isSymbol(previous, '[') ||
+        isSymbol(previous, ',') ||
+        isSymbol(previous, '.'))
+    ) {
+      const option = optionNameAt(tokens, at, false);
+      if (option) {
+        const { start, end } = option.range;
+        const raw = text.slice(start, end);
+        if (raw !== option.name) {
+          edits.push({
+            start,
+            end,
+            value:
+              option.name + raw.replace(/[^\r\n]/g, '').padEnd(raw.length - option.name.length),
+          });
+        }
+      }
+    }
+  }
+  for (const group of groups.sort((a, b) => b.start - a.start)) {
+    let inline = text.slice(group.start, group.end);
+    for (const edit of edits
+      .filter(edit => edit.start >= group.start && edit.end <= group.end)
+      .sort((a, b) => b.start - a.start)) {
+      inline =
+        inline.slice(0, edit.start - group.start) +
+        edit.value +
+        inline.slice(edit.end - group.start);
+      edits.splice(edits.indexOf(edit), 1);
+    }
+    // Group field options use the same grammar as other inline field options.
+    parse(`syntax="proto2"; message GroupOptions { optional string field = 1 ${inline}; }`);
+    edits.push({
+      ...group,
+      value: text.slice(group.start, group.end).replace(/[^\r\n]/g, ' '),
+    });
+  }
+  return edits;
 }
 
 export function parseProtoDocument(uri: string, text: string): ProtoDocumentIndex | undefined {
@@ -462,25 +754,23 @@ export function parseProtoDocument(uri: string, text: string): ProtoDocumentInde
     try {
       parsed = parse(text, options);
     } catch (originalError) {
-      const packageDeclaration = latePackageDeclaration(text, tokens);
-      if (!packageDeclaration) throw originalError;
-      // protobufjs rejects a valid package after declarations; normalize only reflection input.
-      const moved =
-        text.slice(0, packageDeclaration.start) +
-        text.slice(packageDeclaration.start, packageDeclaration.end).replace(/[^\r\n]/g, ' ') +
-        text.slice(packageDeclaration.end);
-      const syntax = tokens.findIndex(
-        token => token.kind === 'identifier' && token.value === 'syntax'
-      );
-      let insertion = 0;
-      if (syntax >= 0) {
-        const end = tokens.findIndex((token, index) => index > syntax && token.value === ';');
-        if (end >= 0) insertion = tokens[end].end;
+      const sourcePackage = sourcePackageDeclaration(tokens);
+      const packageDeclaration = sourcePackage?.afterDeclaration ? sourcePackage : undefined;
+      const edits = reflectionOptionEdits(text, tokens);
+      if (!packageDeclaration && !edits.length) throw originalError;
+      if (packageDeclaration) {
+        const { start, end, headerEnd, name } = packageDeclaration;
+        edits.push({
+          start,
+          end,
+          value: text.slice(start, end).replace(/[^\r\n]/g, ' '),
+        });
+        edits.push({ start: headerEnd, end: headerEnd, value: `\npackage ${name};\n` });
       }
-      const reflectionText =
-        moved.slice(0, insertion) +
-        `\npackage ${packageDeclaration.name};\n` +
-        moved.slice(insertion);
+      let reflectionText = text;
+      for (const { start, end, value } of edits.sort((a, b) => b.start - a.start)) {
+        reflectionText = reflectionText.slice(0, start) + value + reflectionText.slice(end);
+      }
       parsed = parse(reflectionText, options);
     }
     const index: ProtoDocumentIndex = {
@@ -495,53 +785,52 @@ export function parseProtoDocument(uri: string, text: string): ProtoDocumentInde
     const builder = new SourceIndexBuilder(index, parsed.root, tokens);
     builder.build();
     documentSymbols.set(index, builder.symbols);
+    documentExtensions.set(index, builder.extensions);
     return index;
   } catch {
     return undefined;
   }
+}
 
-  function latePackageDeclaration(
-    text: string,
-    tokens: SourceToken[]
-  ): { name: string; start: number; end: number } | undefined {
-    let depth = 0;
-    const packages: { name: string; start: number; end: number; afterDeclaration: boolean }[] = [];
-    let sawDeclaration = false;
-    for (let i = 0; i < tokens.length; i++) {
-      const token = tokens[i];
-      if (token.kind === 'symbol' && token.value === '{') {
-        depth++;
-        continue;
-      }
-      if (token.kind === 'symbol' && token.value === '}') {
-        depth--;
-        continue;
-      }
-      if (depth !== 0 || token.kind !== 'identifier') continue;
-      if (token.value === 'package') {
-        const start = token.start;
-        let name = '';
-        let at = i + 1;
-        let expectName = true;
-        while (at < tokens.length && tokens[at].value !== ';') {
-          const part = tokens[at];
-          if (expectName ? part.kind !== 'identifier' : part.value !== '.') return undefined;
-          name += part.value;
-          expectName = !expectName;
-          at++;
-        }
-        if (!name || expectName || tokens[at]?.value !== ';') return undefined;
-        packages.push({ name, start, end: tokens[at].end, afterDeclaration: sawDeclaration });
-        i = at;
-      } else if (
-        ['message', 'enum', 'service', 'extend', 'import', 'option'].includes(token.value)
-      ) {
-        sawDeclaration = true;
-      }
+export function sourcePackageDeclaration(tokens: readonly SourceToken[]) {
+  let result:
+    | (ProtoSourceRange & { name: string; afterDeclaration: boolean; headerEnd: number })
+    | undefined;
+  let sawDeclaration = false;
+  let headerEnd = 0;
+  for (const { startToken, nextToken, complete } of topLevelStatements(tokens)) {
+    const token = tokens[startToken];
+    if (token.kind !== 'identifier') continue;
+    if (token.value === 'package') {
+      const name = readSourceType(tokens, startToken + 1);
+      const end = tokens[nextToken - 1];
+      if (
+        result ||
+        !complete ||
+        !name ||
+        name.name.startsWith('.') ||
+        name.next !== nextToken - 1 ||
+        !isSymbol(end, ';')
+      )
+        return;
+      result = {
+        name: name.name,
+        start: token.start,
+        end: end.end,
+        afterDeclaration: sawDeclaration,
+        headerEnd,
+      };
+    } else if (
+      !sawDeclaration &&
+      complete &&
+      (token.value === 'syntax' || token.value === 'edition')
+    ) {
+      headerEnd = tokens[nextToken - 1].end;
+    } else if (['message', 'enum', 'service', 'extend', 'import', 'option'].includes(token.value)) {
+      sawDeclaration = true;
     }
-    if (packages.length !== 1 || !packages[0].afterDeclaration) return undefined;
-    return packages[0];
   }
+  return result;
 }
 
 function getResolutionSymbols(
@@ -557,10 +846,19 @@ function getResolutionSymbols(
   if (previous) {
     return previous;
   }
-  const result: ResolutionSymbols = { names: new Set(), declarations: new Map() };
+  const result: ResolutionSymbols = {
+    names: new Set(),
+    declarations: new Map(),
+    extensions: new Map(),
+  };
   const documents = new Map(visible.map(document => [document.uri, document]));
   documents.set(index.uri, index);
   for (const document of documents.values()) {
+    for (const extension of documentExtensions.get(document) ?? []) {
+      const extensions = result.extensions.get(extension.fullName) ?? [];
+      extensions.push(extension);
+      result.extensions.set(extension.fullName, extensions);
+    }
     for (const declaration of document.types) {
       let prefix = declaration.fullName;
       while (prefix) {
@@ -576,11 +874,84 @@ function getResolutionSymbols(
   return result;
 }
 
+export function resolveOptionExtension(
+  index: ProtoDocumentIndex,
+  usage: ProtoTypeUsage,
+  visible: readonly ProtoDocumentIndex[]
+): ProtoExtensionDeclaration | undefined {
+  const name = usage.extensionName;
+  if (!name) return;
+  const { extensions } = getResolutionSymbols(index, visible);
+  const select = (fullName: string) => {
+    const candidates = extensions.get(fullName);
+    return candidates?.length === 1 ? candidates[0] : undefined;
+  };
+  if (usage.aggregate) {
+    const lookup = (uri: string, typeName: string, scope: string) => {
+      const source = uri === index.uri ? index : visible.find(document => document.uri === uri);
+      return (
+        source &&
+        resolveTypeUsage(
+          source,
+          { typeName, scope, kind: 'field', owner: '', range: usage.range },
+          visible
+        )
+      );
+    };
+    const valueType = (ext: ProtoExtensionDeclaration) =>
+      lookup(ext.uri, ext.valueType.name, ext.scope);
+    const root =
+      usage.aggregate.option && resolveOptionExtension(index, usage.aggregate.option, visible);
+    let parent = root && valueType(root);
+    for (const edge of usage.aggregate.path) {
+      if (!parent) return;
+      if (typeof edge === 'string') {
+        const field = parent.fields.find(field => field.name === edge);
+        parent = field && lookup(parent.uri, field.type, parent.fullName);
+      } else {
+        const extension = resolveOptionExtension(index, edge, visible);
+        parent = extension && valueType(extension);
+      }
+    }
+    if (!parent || name.startsWith('.')) return;
+    // Text-format extension names are relative to the extendee's enclosing
+    // scope, not the source file that contains the option.
+    let scope = parent.fullName;
+    while (scope) {
+      scope = scope.slice(0, Math.max(0, scope.lastIndexOf('.')));
+      const candidates = extensions.get(qualify(scope, name));
+      if (candidates?.length) {
+        const matches = candidates.filter(extension => {
+          const extendee = lookup(extension.uri, extension.extendee.name, extension.scope);
+          return extendee?.uri === parent?.uri && extendee?.fullName === parent?.fullName;
+        });
+        if (matches.length) return matches.length === 1 ? matches[0] : undefined;
+      }
+    }
+    return;
+  }
+  if (name.startsWith('.')) return select(name.slice(1));
+  let scope = usage.scope;
+  while (true) {
+    const fullName = qualify(scope, name);
+    if (extensions.has(fullName)) return select(fullName);
+    if (!scope) return;
+    scope = scope.slice(0, Math.max(0, scope.lastIndexOf('.')));
+  }
+}
+
 export function resolveTypeUsage(
   index: ProtoDocumentIndex,
   usage: ProtoTypeUsage,
   visible: readonly ProtoDocumentIndex[]
 ): ProtoTypeDeclaration | undefined {
+  if (usage.opaque) return undefined;
+  if (usage.kind === 'option') {
+    const extension = resolveOptionExtension(index, usage, visible);
+    const owner =
+      extension && getResolutionSymbols(index, visible).declarations.get(extension.scope);
+    return owner?.length === 1 && owner[0].uri === extension?.uri ? owner[0] : undefined;
+  }
   if (isScalar(usage.typeName)) {
     return undefined;
   }
@@ -625,7 +996,13 @@ export function findTypeAtOffset(
     return declaration;
   }
   const usage = index.usages.find(candidate => contains(candidate.range));
-  return usage ? resolveTypeUsage(index, usage, visible) : undefined;
+  if (!usage) return;
+  const resolved = resolveTypeUsage(index, usage, visible);
+  if (usage.kind !== 'option' || !resolved) return resolved;
+  const segment = boundSegments(usage, resolved).find(candidate => contains(candidate.range));
+  return visible
+    .find(document => document.uri === resolved.uri)
+    ?.types.find(type => type.fullName === segment?.fullName);
 }
 
 export function hasSymbol(index: ProtoDocumentIndex, name: string): boolean {

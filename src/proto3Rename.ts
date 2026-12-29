@@ -3,6 +3,7 @@ import {
   boundSegments,
   hasSymbol,
   parseProtoDocument,
+  resolveOptionExtension,
   ProtoDocumentIndex,
   ProtoSourceRange,
   ProtoTypeIdentity,
@@ -55,13 +56,19 @@ export function planRename(callers: Callers, target: ProtoTypeIdentity, newName:
     if (index.uri === target.uri) {
       const declaration = index.types.find(t => t.fullName === target.fullName);
       if (!declaration) throw new Error('Declaration changed. Try again.');
+      if (declaration.group) throw new Error('Renaming a group would also rename its field.');
       ranges.push(declaration.range);
     }
     for (const usage of index.usages) {
       const resolved = resolveTypeUsage(index, usage, visible);
       if (!resolved) {
-        if (usage.typeName.split('.').includes(name))
-          throw new Error('Unresolved reference in ' + index.uri);
+        if (
+          usage.typeName.split('.').includes(name) &&
+          (usage.kind !== 'option' || !resolveOptionExtension(index, usage, visible))
+        )
+          throw new Error(
+            `Unresolved reference ${usage.extensionName ?? usage.typeName} in ${index.uri}`
+          );
         continue;
       }
       if (!owns(resolved)) continue;
@@ -95,7 +102,18 @@ export function planRename(callers: Callers, target: ProtoTypeIdentity, newName:
     const next = updated.get(index.uri) ?? index;
     const scope = visible.map(d => updated.get(d.uri) ?? d);
     for (let i = 0; i < index.usages.length; i++) {
-      const before = resolveTypeUsage(index, index.usages[i], visible);
+      const usage = index.usages[i];
+      if (usage.kind === 'option') {
+        const before = resolveOptionExtension(index, usage, visible);
+        const after = resolveOptionExtension(next, next.usages[i], scope);
+        const expected =
+          before && owns({ uri: before.uri, fullName: before.scope })
+            ? nextName + before.fullName.slice(target.fullName.length)
+            : before?.fullName;
+        if (before?.uri !== after?.uri || expected !== after?.fullName)
+          throw new Error(`Rename would change option ${usage.extensionName} in ${index.uri}`);
+      }
+      const before = resolveTypeUsage(index, usage, visible);
       const after = resolveTypeUsage(next, next.usages[i], scope);
       const expected =
         before && owns(before)

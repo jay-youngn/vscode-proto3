@@ -122,6 +122,7 @@ message Container {
     const index = document(`syntax = "proto3";
 package example;
 message Value {}
+message custom {}
 service Api {
   rpc First (
     stream .example.Value
@@ -132,8 +133,12 @@ service Api {
   }
   rpc Second(Value) returns(Value);
 }`);
+    const [option] = index.usages.filter(reference => reference.kind === 'option');
+    assert.strictEqual(option.extensionName, 'custom.routing');
+    assert.strictEqual(resolveTypeUsage(index, option, [index]), undefined);
+    const rpc = index.usages.filter(reference => reference.kind !== 'option');
     assert.deepStrictEqual(
-      index.usages.map(reference => [reference.owner, reference.kind, reference.typeName]),
+      rpc.map(reference => [reference.owner, reference.kind, reference.typeName]),
       [
         ['example.Api.First', 'request', '.example.Value'],
         ['example.Api.First', 'response', 'Value'],
@@ -141,7 +146,7 @@ service Api {
         ['example.Api.Second', 'response', 'Value'],
       ]
     );
-    for (const reference of index.usages) {
+    for (const reference of rpc) {
       assert.strictEqual(
         index.text.slice(reference.range.start, reference.range.end),
         reference.typeName
@@ -154,6 +159,7 @@ service Api {
     const index = document(`syntax = "proto3";
 /* message Fake { Fake value = 1; } */
 message Value {}
+message custom {}
 message Container {
   option (custom.data) = {
     message: "message Fake {}"
@@ -165,10 +171,16 @@ message Container {
 }`);
     assert.deepStrictEqual(
       index.types.map(type => type.name),
-      ['Value', 'Container']
+      ['Value', 'custom', 'Container']
     );
-    assert.strictEqual(index.usages.length, 1);
-    assert.strictEqual(index.usages[0].owner, 'Container.real');
+    assert.deepStrictEqual(
+      index.usages.map(reference => [reference.kind, reference.owner, reference.extensionName]),
+      [
+        ['option', 'Container', 'custom.data'],
+        ['field', 'Container.real', undefined],
+      ]
+    );
+    assert.strictEqual(resolveTypeUsage(index, index.usages[0], [index]), undefined);
     assert.strictEqual(findTypeAtOffset(index, index.text.indexOf('Fake'), [index]), undefined);
     assert.strictEqual(
       findTypeAtOffset(index, index.text.indexOf('Value fake = 8'), [index]),
@@ -280,8 +292,78 @@ message Scope {
     for (const text of [
       'syntax="proto3"; message Value {} package demo; package other;',
       'syntax="proto3"; message Value {} package demo..other;',
+      `syntax="proto3"; message Value {} package a '.' b;`,
+      `syntax="proto3"; message Value {} package a ';'`,
+      'syntax="proto3"; message Value {} package a',
     ])
       assert.strictEqual(parseProtoDocument('file:///workspace/main.proto', text), undefined);
+  });
+
+  test('does not mistake an option field named package for a top-level declaration', () => {
+    const index = document(`syntax="proto3";
+import "google/protobuf/descriptor.proto";
+message Opts { extend google.protobuf.FileOptions { bool package = 50001; } }
+option (Opts.package) = true;
+package demo;`);
+    assert.strictEqual(index.packageName, 'demo');
+    const option = index.usages.find(usage => usage.extensionName === 'Opts.package');
+    assert.ok(option);
+    assert.strictEqual(resolveTypeUsage(index, option, [index])?.fullName, 'demo.Opts');
+  });
+
+  test('resolves option owner segments in declarations, inline options, RPCs and aggregates', () => {
+    const index = document(`syntax="proto2"; package demo;
+import "google/protobuf/descriptor.proto";
+message Bag { extensions 100 to max; }
+message Opts {
+  extend google.protobuf.FileOptions { optional bool file_flag = 50001; }
+  extend google.protobuf.MessageOptions { optional bool message_flag = 50002; }
+  extend google.protobuf.FieldOptions { optional bool field_flag = 50003; }
+  extend google.protobuf.EnumOptions { optional bool enum_flag = 50004; }
+  extend google.protobuf.EnumValueOptions { optional bool item_flag = 50005; }
+  extend google.protobuf.ServiceOptions { optional bool service_flag = 50006; }
+  extend google.protobuf.MethodOptions { optional bool rpc_flag = 50007; }
+  extend Bag { optional bool data = 100; }
+}
+extend google.protobuf.FileOptions { optional Bag bag = 50008; }
+option (Opts /* 😀 */ . file_flag) = true;
+message Data {
+  option (Opts.message_flag) = true;
+  optional string value = 1 [ (Opts.field_flag) = true ];
+}
+enum E {
+  option (Opts.enum_flag) = true;
+  NONE = 0 [(Opts.item_flag) = true];
+}
+service API {
+  option (Opts.service_flag) = true;
+  rpc Call(Data) returns (Data) { option (Opts.rpc_flag) = true; }
+}
+option (bag) = { [demo.Opts.data]: true };
+option (bag).(Opts.data) = false;`);
+    const options = index.usages.filter(usage => usage.kind === 'option');
+    assert.deepStrictEqual(
+      options.map(usage => usage.extensionName),
+      [
+        'Opts.file_flag',
+        'Opts.message_flag',
+        'Opts.field_flag',
+        'Opts.enum_flag',
+        'Opts.item_flag',
+        'Opts.service_flag',
+        'Opts.rpc_flag',
+        'bag',
+        'demo.Opts.data',
+        'bag',
+        'Opts.data',
+      ]
+    );
+    for (const usage of options.filter(usage => usage.extensionName !== 'bag')) {
+      assert.strictEqual(resolveTypeUsage(index, usage, [index])?.fullName, 'demo.Opts');
+      const segment = usage.segments?.[usage.segments.length - 1];
+      assert.ok(segment);
+      assert.strictEqual(index.text.slice(segment.start, segment.end), 'Opts');
+    }
   });
 
   test('combines adjacent import strings while keeping each source segment', () => {

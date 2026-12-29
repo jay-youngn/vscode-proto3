@@ -96,9 +96,10 @@ Set `validate_on_save` to false to disable checking independently of generation.
 
 #### Refactoring
 
-F2 renames message and enum types in workspace files, including qualified nested types and RPCs.
-It checks name collisions and type bindings before returning edits. Fields, methods, enum members
-and declarations in external dependencies are outside this operation.
+F2 renames message and enum types in workspace files, including references in RPCs, proto2 group
+bodies, and custom option qualifiers. It checks for collisions and refuses the whole rename when
+it cannot verify a relevant reference. Fields, methods, enum members, group declarations, and
+declarations in external dependencies are outside this operation.
 
 **Changing field or enum numbers can break compatibility with deployed clients and stored data.**
 Use renumbering only on unpublished schemas. The manual command acts on the innermost message or enum.
@@ -203,6 +204,7 @@ Use `${workspaceFolder}`, `${workspaceFolder:name}`, `${env:HOME}` or `${config:
 #### Code Completion
 
 Completion follows the cursor context, including map keys, RPC messages, nested types and import paths.
+When an import path uses adjacent quoted segments, completion edits only the active segment.
 Selecting a workspace type can add its import. Set `"proto3.completion.autoImport": false` at the top
 level of settings to limit type suggestions to visible declarations. External dependencies are resolved
 through imports and include paths.

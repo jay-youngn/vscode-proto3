@@ -7,6 +7,7 @@ import { completionContext, completionIndex } from '../src/proto3SyntacticScopeG
 import { parseProtoDocument, resolveTypeUsage } from '../src/proto3TypeIndex';
 import { Proto3TypeWorkspace, ProtoTypeWorkspaceHost } from '../src/proto3TypeWorkspace';
 import { getProject } from '../src/proto3Configuration';
+import { importAt } from '../src/proto3Import';
 
 class Uri {
   constructor(
@@ -242,6 +243,29 @@ suite('Proto3 completion', () => {
     assert.strictEqual(context.start, text.indexOf('In|'));
   });
 
+  test('shares strict root package parsing in completion contexts and tolerant indexes', () => {
+    const valid =
+      'option (Opts.package) = { value: "package wrong;" }; package api.v1; message Outer { invalid;';
+    assert.strictEqual(completionContext(valid, valid.length).typeScope, 'api.v1.Outer');
+    assert.strictEqual(
+      completionIndex('file:///workspace/main.proto', valid).packageName,
+      'api.v1'
+    );
+    for (const declaration of [
+      'option (Opts.package) = "wrong";',
+      "package api '.' bad;",
+      'package api..bad;',
+    ]) {
+      const text = declaration + ' message Outer { invalid;';
+      assert.strictEqual(completionContext(text, text.length).typeScope, 'Outer', text);
+      assert.strictEqual(
+        completionIndex('file:///workspace/main.proto', text).packageName,
+        '',
+        text
+      );
+    }
+  });
+
   test('includes local nested types even when the cursor is in an incomplete field', async () => {
     const items = await complete('syntax="proto3"; message Outer { message Child {} Ch| }');
     assert.ok(labels(items).includes('Child'));
@@ -430,6 +454,16 @@ suite('Proto3 completion', () => {
     assert.ok(!items.some(item => item.additionalTextEdits && item.detail?.includes('Wanted')));
   });
 
+  test('rejects an automatic import that would rebind a top-level custom option', async () => {
+    const extension = 'extend google.protobuf.FileOptions { bool flag = 50001; }';
+    add('/workspace/old.proto', `syntax="proto3"; ${extension}`);
+    add('/workspace/new.proto', `syntax="proto3"; package api; ${extension} message Wanted {}`);
+    const items = await complete(
+      'syntax="proto3"; package api; import "old.proto"; option (flag) = true; message Caller { Wan| }'
+    );
+    assert.ok(!items.some(item => item.additionalTextEdits && item.detail?.includes('Wanted')));
+  });
+
   test('rejects conflicting service names and ambiguous workspace declarations', async () => {
     add('/workspace/types.proto', 'syntax="proto3"; package api; message Request {}');
     assert.ok(
@@ -524,6 +558,200 @@ suite('Proto3 completion', () => {
       assert.ok(labels(items).includes('folder/types.proto'), statement);
       assert.ok(labels(items).includes('folder/'), statement);
     }
+  });
+
+  test('applies import completions in every literal while preserving the other source bytes', async () => {
+    add('/workspace/schemas/payload.proto', 'syntax="proto3"; message Payload {}');
+    const examples = [
+      'import "sch|wrong" "payload.proto";',
+      'import public "schemas/" \'pay|wrong\';',
+      'import weak "schemas/" /* 😀 "ignored" */ \'pay\' "lo|wrong";',
+      'import "schemas/" \'pay|wrong\' "load.proto";',
+      String.raw`import "schem\qas/" 'pay|wrong' "load.proto";`,
+      'import "schemas/" /* comment */ "pay|',
+      'import "schemas/" \'pay\' "load.pr|wrong";',
+    ];
+    for (const marked of examples) {
+      const offset = marked.indexOf('|');
+      const original = marked.replace('|', '');
+      const context = completionContext(original, offset);
+      assert.ok(context.importPath, marked);
+      const item = (await complete(marked)).find(item => item.label === 'schemas/payload.proto');
+      assert.ok(item, marked);
+      const doc = document(original);
+      const range = item.range as vscode.Range;
+      const start = doc.offsetAt(range.start);
+      const end = doc.offsetAt(range.end);
+      assert.strictEqual(start, offset, marked);
+      assert.strictEqual(end, context.importPath.currentSegmentEnd, marked);
+      let result = original.slice(0, start) + String(item.insertText) + original.slice(end);
+      assert.strictEqual(result.slice(0, offset), original.slice(0, offset), marked);
+      assert.strictEqual(
+        result.slice(offset + String(item.insertText).length),
+        original.slice(end),
+        marked
+      );
+      if (!/['"];$/.test(result)) result += '";';
+      assert.strictEqual(importAt(result, offset), 'schemas/payload.proto', result);
+    }
+  });
+
+  test('completes directories in later literals and suppresses incompatible fixed suffixes', async () => {
+    add('/workspace/schemas/deep/payload.proto', 'syntax="proto3"; message Payload {}');
+    const marked = 'import public "schemas/" "de|wrong";';
+    const item = (await complete(marked)).find(item => item.label === 'schemas/deep/');
+    assert.ok(item);
+    assert.strictEqual(item.insertText, 'ep/');
+    assert.ok(
+      !(await complete('import "schemas/" "de|" ".other";')).some(
+        item =>
+          item.kind === api.CompletionItemKind.File || item.kind === api.CompletionItemKind.Folder
+      )
+    );
+    assert.ok(
+      !(await complete('import "schemas/deep/payload.proto" "|extra" "payload.proto";')).some(
+        item => item.kind === api.CompletionItemKind.File
+      )
+    );
+  });
+
+  test('decodes escaped prefixes and keeps escaped text outside the completion edit', async () => {
+    add('/workspace/schemas/payload.proto', 'syntax="proto3"; message Payload {}');
+    const marked = String.raw`import "schem\0" "pay|wrong";`;
+    const context = completionContext(marked.replace('|', ''), marked.indexOf('|'));
+    assert.strictEqual(context.importPath?.logicalPrefixBeforeCursor, 'schem\0pay');
+    const escaped = String.raw`import "schemas/" "pa\ty|wrong";`;
+    assert.strictEqual(
+      completionContext(escaped.replace('|', ''), escaped.indexOf('|')).importPath
+        ?.logicalPrefixBeforeCursor,
+      'schemas/pa\ty'
+    );
+    const slash = String.raw`import "schemas/" "pa\|y";`;
+    assert.strictEqual(
+      completionContext(slash.replace('|', ''), slash.indexOf('|')).importPath,
+      undefined
+    );
+    assert.deepStrictEqual(await complete(slash), []);
+  });
+
+  test('only offers quoted paths when the preserved literal can encode them faithfully', async () => {
+    for (const quote of ['"', "'"])
+      add(`/workspace/schemas/pay${quote}load.proto`, 'syntax="proto3"; message Payload {}');
+    for (const quote of ['"', "'"]) {
+      const otherQuote = quote === '"' ? "'" : '"';
+      const marked = `import "schemas/" ${quote}pay|${quote};`;
+      const items = await complete(marked);
+      assert.ok(!labels(items).includes(`schemas/pay${quote}load.proto`));
+      const item = items.find(item => item.label === `schemas/pay${otherQuote}load.proto`);
+      assert.ok(item);
+      const original = marked.replace('|', '');
+      const doc = document(original);
+      const range = item.range as vscode.Range;
+      const result =
+        original.slice(0, doc.offsetAt(range.start)) +
+        String(item.insertText) +
+        original.slice(doc.offsetAt(range.end));
+      assert.strictEqual(importAt(result, marked.indexOf('|')), item.label);
+    }
+  });
+
+  test('ignores import-shaped strings in comments, options and nested declarations', async () => {
+    add('/workspace/schemas/payload.proto', 'syntax="proto3"; message Payload {}');
+    for (const marked of [
+      '// import "schemas/" "pay|";',
+      'option java_package = "schemas/" "pay|";',
+      'option (x) = { import "schemas/" "pay|" };',
+      'message M { import "schemas/" "pay|"; }',
+    ])
+      assert.deepStrictEqual(await complete(marked), [], marked);
+  });
+
+  test('filters duplicate complete logical imports without hiding a different concatenated path', async () => {
+    add('/workspace/schemas/payload.proto', 'syntax="proto3"; message Payload {}');
+    assert.ok(
+      !labels(
+        await complete('import public "schemas/" \'payload.proto\'; import "schemas/" "pay|";')
+      ).includes('schemas/payload.proto')
+    );
+    assert.ok(
+      labels(
+        await complete('import "schemas/payload.proto" ".suffix.proto"; import "schemas/" "pay|";')
+      ).includes('schemas/payload.proto')
+    );
+  });
+
+  test('auto-import offers a path distinct from an existing concatenated import', async () => {
+    add('/workspace/base.proto', 'syntax="proto3"; message Wanted {}');
+    add('/workspace/base.proto.suffix.proto', 'syntax="proto3"; message Other {}');
+    const items = await complete(
+      'syntax="proto3"; import "base.proto" ".suffix.proto"; message M { Wan| }'
+    );
+    const wanted = items.find(item => item.label === 'Wanted');
+    assert.ok(wanted?.additionalTextEdits?.length);
+    const doc = documents[0];
+    const edit = wanted.additionalTextEdits[0];
+    const start = doc.offsetAt(edit.range.start);
+    const end = doc.offsetAt(edit.range.end);
+    const result = doc.getText().slice(0, start) + edit.newText + doc.getText().slice(end);
+    assert.strictEqual(importAt(result, result.indexOf('"base.proto";') + 1), 'base.proto');
+    assert.strictEqual(importInsertion(result, 'base.proto'), undefined);
+    assert.ok(
+      !(await complete('syntax="proto3"; import "base" ".proto"; message M { Wan| }')).some(
+        item => item.label === 'Wanted' && item.additionalTextEdits
+      )
+    );
+  });
+
+  test('insertion compares complete paths and ignores nested or option-shaped imports', () => {
+    for (const modifier of ['', 'public ', 'weak ']) {
+      const text = `syntax='proto3';\r\nimport ${modifier}'base.proto' /* split */ ".suffix.proto"; // keep\r\nmessage M {}`;
+      assert.ok(importInsertion(text, 'base.proto'));
+      assert.strictEqual(importInsertion(text, 'base.proto.suffix.proto'), undefined);
+    }
+    for (const text of [
+      'option (x) = { import "base.proto" }; message M {}',
+      'message M { import "base.proto"; }',
+      '// import "base.proto";\nmessage M {}',
+    ])
+      assert.ok(importInsertion(text, 'base.proto'), text);
+  });
+
+  test('insertion escapes the selected quote, backslashes and line endings', () => {
+    const insertion = importInsertion("import 'old.proto';", "quote'and\\slash\n.proto");
+    assert.ok(insertion);
+    assert.strictEqual(insertion.text, "\nimport 'quote\\'and\\\\slash\\n.proto';\n");
+  });
+
+  test('import completions reject stale document versions and import generations', async () => {
+    add('/workspace/schemas/payload.proto', 'syntax="proto3"; message Payload {}');
+    for (const invalidate of [
+      (doc: vscode.TextDocument) => {
+        Object.defineProperty(doc, 'version', { value: 2 });
+      },
+      () => fire('change', Uri.file('/workspace/schemas/payload.proto')),
+    ]) {
+      const text = 'import "schemas/" "pay";';
+      const doc = document(text);
+      documents = [doc];
+      const pending = provider.provideCompletionItems(
+        doc,
+        doc.positionAt(text.indexOf('pay') + 3),
+        cancellation
+      );
+      invalidate(doc);
+      assert.deepStrictEqual(await pending, []);
+    }
+    const token = { isCancellationRequested: false };
+    const text = 'import "schemas/" "pay";';
+    const doc = document(text);
+    documents = [doc];
+    const pending = provider.provideCompletionItems(
+      doc,
+      doc.positionAt(text.indexOf('pay') + 3),
+      token as vscode.CancellationToken
+    );
+    token.isCancellationRequested = true;
+    assert.deepStrictEqual(await pending, []);
   });
 
   test('rejects cancellation, document changes during reads and use after disposal', async () => {

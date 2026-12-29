@@ -13,6 +13,7 @@ import {
   shortestTypeName,
 } from './proto3AutoImport';
 import { ProtoDocumentIndex, ProtoTypeUsage } from './proto3TypeIndex';
+import { sourceTokens } from './proto3SourceTokens';
 import { Proto3TypeWorkspace } from './proto3TypeWorkspace';
 
 const kwSyntax = createCompletionKeyword('syntax');
@@ -513,29 +514,53 @@ export class Proto3CompletionItemProvider
       document.positionAt(context.end)
     );
     const uri = document.uri.toString();
+    const version = document.version;
     const revision = this.imports.revision;
     const current = () =>
       !this.disposed &&
       !token.isCancellationRequested &&
+      document.version === version &&
       document.getText() === text &&
       this.imports.revision === revision;
     if (context.importPath !== undefined) {
-      const paths = await this.imports.importPaths(document.uri, context.importPath, token);
+      const imported = context.importPath;
+      const prefix = imported.logicalPrefixBeforeCursor;
+      const paths = await this.imports.importPaths(document.uri, prefix, token);
       if (!current()) return [];
       const index = completionIndex(uri, text, document.offsetAt(position));
       return paths
         .filter(
           candidate =>
-            candidate.directory || !index.imports.some(imported => imported.path === candidate.path)
+            candidate.path.startsWith(prefix) &&
+            candidate.path.endsWith(imported.literalSuffix) &&
+            candidate.path.length >= prefix.length + imported.literalSuffix.length &&
+            (candidate.directory ||
+              !index.imports.some(imported => imported.path === candidate.path))
         )
-        .map(candidate => {
+        .flatMap(candidate => {
           const item = new vscode.CompletionItem(
             candidate.path,
             candidate.directory ? vscode.CompletionItemKind.Folder : vscode.CompletionItemKind.File
           );
           item.range = range;
-          item.insertText = candidate.path;
-          return item;
+          const remaining = candidate.path.slice(
+            prefix.length,
+            candidate.path.length - imported.literalSuffix.length
+          );
+          item.insertText = remaining
+            .replace(/\\/g, '\\\\')
+            .replace(new RegExp(imported.quote, 'g'), `\\${imported.quote}`)
+            .replace(/\r/g, '\\r')
+            .replace(/\n/g, '\\n')
+            .replace(/\t/g, '\\t')
+            .replace(/\0/g, '\\0');
+          if (
+            sourceTokens(imported.quote + item.insertText + imported.quote)[0]?.value !== remaining
+          )
+            return [];
+          item.filterText =
+            text.slice(imported.currentSegmentRange.start + 1, context.start) + item.insertText;
+          return [item];
         });
     }
     const mode = suggestionMode(context);

@@ -1,6 +1,18 @@
 import type * as vscode from 'vscode';
-import { sourceTokens, SourceToken } from './proto3SourceTokens';
-import { parseProtoDocument, ProtoDocumentIndex, ProtoTypeDeclaration } from './proto3TypeIndex';
+import { tokenize } from 'protobufjs';
+import {
+  ProtoStringSequence,
+  readStringSequence,
+  sourceTokens,
+  SourceToken,
+  topLevelStatements,
+} from './proto3SourceTokens';
+import {
+  parseProtoDocument,
+  ProtoDocumentIndex,
+  ProtoTypeDeclaration,
+  sourcePackageDeclaration,
+} from './proto3TypeIndex';
 
 export type CompletionScope =
   | 'root'
@@ -17,6 +29,15 @@ interface Frame {
   start: number;
 }
 
+export interface ProtoImportPathContext {
+  sequence: ProtoStringSequence;
+  logicalPrefixBeforeCursor: string;
+  currentSegmentEnd: number;
+  currentSegmentRange: { start: number; end: number };
+  quote: string;
+  literalSuffix: string;
+}
+
 export interface ProtoCompletionContext {
   scope: CompletionScope;
   typeScope: string;
@@ -26,8 +47,7 @@ export interface ProtoCompletionContext {
   start: number;
   end: number;
   ignored: boolean;
-  importPath?: string;
-  importQuote?: string;
+  importPath?: ProtoImportPathContext;
 }
 
 /** Strings and comments can be unfinished while the user is typing. */
@@ -60,29 +80,64 @@ function lexicalState(text: string): { kind: 'code' | 'comment' | 'string'; star
   return { kind: kind === 'line' || kind === 'block' ? 'comment' : kind, start };
 }
 
-function packageName(tokens: SourceToken[]): string {
-  let depth = 0;
-  for (let i = 0; i < tokens.length; i++) {
-    if (tokens[i].kind === 'symbol' && tokens[i].value === '{') depth++;
-    if (tokens[i].kind === 'symbol' && tokens[i].value === '}') depth--;
-    if (depth === 0 && tokens[i].kind === 'identifier' && tokens[i].value === 'package') {
-      const parts: string[] = [];
-      for (let j = i + 1; j < tokens.length && tokens[j].value !== ';'; j++) {
-        if (tokens[j].kind !== 'identifier' && tokens[j].value !== '.') break;
-        parts.push(tokens[j].value);
-      }
-      return parts.join('');
-    }
-  }
-  return '';
-}
-
 function frameFor(statement: SourceToken[], start: number): Frame {
   const keyword = statement[0]?.value;
   if (keyword === 'message' || keyword === 'enum' || keyword === 'service' || keyword === 'oneof') {
     return { name: keyword, typeName: statement[1]?.value, start };
   }
   return { name: keyword === 'rpc' ? 'rpcbody' : 'other', start };
+}
+
+function importPathContext(
+  text: string,
+  offset: number,
+  start: number,
+  statement: SourceToken[]
+): ProtoImportPathContext | undefined {
+  if (statement[0]?.kind !== 'identifier' || statement[0].value !== 'import') return;
+  let first = 1;
+  if (
+    statement[first]?.kind === 'identifier' &&
+    ['public', 'weak'].includes(statement[first].value)
+  )
+    first++;
+  if (statement.slice(first).some(token => token.kind !== 'string')) return;
+  const rawPrefix = text.slice(start + 1, offset);
+  // Replacing from inside an escape would change the decoded, preserved prefix.
+  if (/[\r\n]/.test(rawPrefix) || (rawPrefix.match(/\\*$/)?.[0].length ?? 0) % 2) return;
+  const quote = text[start];
+  let end = start + 1;
+  while (end < text.length && text[end] !== quote && !/[\r\n]/.test(text[end])) {
+    if (text[end] === '\\') end++;
+    end++;
+  }
+  if (offset > end) return;
+  const closed = text[end] === quote;
+  const active: SourceToken = {
+    kind: 'string',
+    start,
+    end: end + (closed ? 1 : 0),
+    value: tokenize.unescape(text.slice(start + 1, end)),
+  };
+  const tail = closed
+    ? sourceTokens(text.slice(end + 1)).map(token => ({
+        ...token,
+        start: token.start + end + 1,
+        end: token.end + end + 1,
+      }))
+    : [];
+  const tokens = [...statement, active, ...tail];
+  const sequence = readStringSequence(tokens, first);
+  if (!sequence) return;
+  const previous = readStringSequence(statement, first)?.value || '';
+  return {
+    sequence,
+    logicalPrefixBeforeCursor: previous + tokenize.unescape(rawPrefix),
+    currentSegmentEnd: end,
+    currentSegmentRange: { start: active.start, end: active.end },
+    quote,
+    literalSuffix: readStringSequence(tail, 0)?.value || '',
+  };
 }
 
 export function completionContext(text: string, offset: number): ProtoCompletionContext {
@@ -111,7 +166,7 @@ export function completionContext(text: string, offset: number): ProtoCompletion
   const context: ProtoCompletionContext = {
     scope: stack[stack.length - 1]?.name || 'root',
     typeScope: [
-      packageName(sourceTokens(text)),
+      sourcePackageDeclaration(sourceTokens(text))?.name ?? '',
       ...stack.filter(f => f.name === 'message' || f.name === 'service').map(f => f.typeName),
     ]
       .filter(Boolean)
@@ -125,17 +180,48 @@ export function completionContext(text: string, offset: number): ProtoCompletion
     end: offset + suffix.length,
     ignored: state.kind !== 'code',
   };
-  if (state.kind === 'string' && /^import(?:\s+(?:public|weak))?$/.test(context.statement)) {
-    context.ignored = false;
-    context.importPath = before.slice(state.start + 1);
-    context.importQuote = text[state.start];
-    context.start = state.start + 1;
-    let end = offset;
-    while (end < text.length && text[end] !== context.importQuote && !/[\r\n]/.test(text[end]))
-      end++;
-    context.end = end;
+  if (state.kind === 'string' && stack.length === 0) {
+    const imported = importPathContext(text, offset, state.start, statement);
+    if (imported) {
+      context.ignored = false;
+      context.importPath = imported;
+      context.start = offset;
+      context.end = imported.currentSegmentEnd;
+    }
   }
   return context;
+}
+
+function completeImports(tokens: SourceToken[]): ProtoDocumentIndex['imports'] {
+  const imports: ProtoDocumentIndex['imports'] = [];
+  for (const statement of topLevelStatements(tokens)) {
+    const keyword = tokens[statement.startToken];
+    if (!statement.complete || keyword.kind !== 'identifier' || keyword.value !== 'import')
+      continue;
+    let start = statement.startToken + 1;
+    const modifier = tokens[start];
+    const kind =
+      modifier?.kind === 'identifier' && (modifier.value === 'public' || modifier.value === 'weak')
+        ? modifier.value
+        : 'normal';
+    if (kind !== 'normal') start++;
+    const sequence = readStringSequence(tokens, start);
+    const end = tokens[sequence?.nextToken ?? -1];
+    if (
+      !sequence ||
+      sequence.nextToken !== statement.nextToken - 1 ||
+      end?.kind !== 'symbol' ||
+      end.value !== ';'
+    )
+      continue;
+    imports.push({
+      path: sequence.value,
+      kind,
+      range: sequence.ranges[0],
+      ranges: sequence.ranges,
+    });
+  }
+  return imports;
 }
 
 /** Preserve complete declarations and imports even when the active field is incomplete. */
@@ -168,15 +254,18 @@ export function completionIndex(
   );
   repaired += '}'.repeat(Math.max(0, braces));
   const parsed = parseProtoDocument(uri, repaired);
-  if (parsed) parsed.text = text;
-  if (parsed) return parsed;
+  if (parsed) {
+    parsed.text = text;
+    parsed.imports = completeImports(repairedTokens);
+    return parsed;
+  }
   const tokens = original;
   const index: ProtoDocumentIndex = {
     uri,
     text,
-    packageName: packageName(tokens),
+    packageName: sourcePackageDeclaration(tokens)?.name ?? '',
     types: [],
-    imports: [],
+    imports: completeImports(tokens),
     usages: [],
   };
   const stack: { name: string; declaration?: ProtoTypeDeclaration }[] = [];
@@ -211,21 +300,6 @@ export function completionIndex(
       stack.pop();
       statement = [];
     } else if (token.value === ';' && token.kind === 'symbol') {
-      if (!stack.length && statement[0]?.value === 'import') {
-        const imported = statement.filter(t => t.kind === 'string');
-        const modifier =
-          statement[1]?.kind === 'identifier' &&
-          (statement[1].value === 'public' || statement[1].value === 'weak')
-            ? statement[1].value
-            : undefined;
-        if (imported.length)
-          index.imports.push({
-            path: imported.map(part => part.value).join(''),
-            kind: modifier ?? 'normal',
-            range: { start: imported[0].start, end: imported[0].end },
-            ranges: imported.map(part => ({ start: part.start, end: part.end })),
-          });
-      }
       statement = [];
     } else statement.push(token);
   }
